@@ -967,6 +967,44 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().content_size()
     }
 
+    fn request_bounds(&mut self, bounds: Bounds<Pixels>) {
+        let state = self.0.clone();
+        self.0
+            .lock()
+            .executor
+            .spawn(async move {
+                // AppKit sends resize and move callbacks synchronously.
+                let window = state.lock().native_window;
+                unsafe {
+                    let screen = NSWindow::screen(window);
+                    if screen == nil {
+                        return;
+                    }
+                    let frame = NSScreen::frame(screen);
+                    let rect = NSRect::new(
+                        NSPoint::new(
+                            frame.origin.x + bounds.origin.x.0 as f64,
+                            frame.origin.y + frame.size.height
+                                - (bounds.origin.y.0 + bounds.size.height.0) as f64,
+                        ),
+                        NSSize::new(bounds.size.width.0 as f64, bounds.size.height.0 as f64),
+                    );
+                    let _: () = msg_send![window, setFrame: rect display: YES];
+                }
+            })
+            .detach();
+    }
+
+    fn start_window_move(&self) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let event: id = msg_send![window, currentEvent];
+            if event != nil {
+                let _: () = msg_send![window, performWindowDragWithEvent: event];
+            }
+        }
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.0.lock();
         let window = this.native_window;

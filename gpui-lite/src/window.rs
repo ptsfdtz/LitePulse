@@ -1694,6 +1694,17 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Request a frame in logical display coordinates. The compositor may
+    /// choose the position itself (for example on Wayland).
+    pub fn request_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.platform_window.request_bounds(bounds);
+    }
+
+    /// Query the platform for the current pointer, including outside a popup.
+    pub fn platform_mouse_position(&self) -> Point<Pixels> {
+        self.platform_window.mouse_position()
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
@@ -1747,7 +1758,7 @@ impl Window {
         self.platform_window.show_window_menu(position)
     }
 
-    /// Tells the compositor to take control of window movement (Wayland and X11)
+    /// Tells the system to take control of window movement (Wayland, X11 and macOS)
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {

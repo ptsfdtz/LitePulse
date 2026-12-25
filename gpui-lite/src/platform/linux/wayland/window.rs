@@ -841,13 +841,13 @@ impl PlatformWindow for WaylandWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.borrow();
         let state_ptr = self.0.clone();
-        let dp_size = size.to_device_pixels(self.scale_factor());
-
+        // xdg_surface geometry is in logical surface coordinates. The
+        // renderer applies the buffer scale separately in set_size_and_scale.
         state.xdg_surface.set_window_geometry(
             state.bounds.origin.x.0 as i32,
             state.bounds.origin.y.0 as i32,
-            dp_size.width.0,
-            dp_size.height.0,
+            (size.width.0 as i32).max(1),
+            (size.height.0 as i32).max(1),
         );
 
         state

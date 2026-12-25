@@ -1200,6 +1200,29 @@ impl PlatformWindow for X11Window {
             .map(|size| size.div(state.scale_factor))
     }
 
+    fn request_bounds(&mut self, bounds: Bounds<Pixels>) {
+        let scale = self.0.state.borrow().scale_factor;
+        let frame = bounds.to_device_pixels(scale);
+        if check_reply(
+            || "X11 ConfigureWindow failed to set bounds.",
+            self.0.xcb.configure_window(
+                self.0.x_window,
+                &xproto::ConfigureWindowAux::new()
+                    .x(frame.origin.x.0)
+                    .y(frame.origin.y.0)
+                    .width(frame.size.width.0.max(1) as u32)
+                    .height(frame.size.height.0.max(1) as u32),
+            ),
+        )
+        .log_err()
+        .is_some()
+        {
+            // ConfigureNotify only updates the size during a resize.
+            self.0.state.borrow_mut().bounds.origin = bounds.origin;
+        }
+        xcb_flush(&self.0.xcb);
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.0.state.borrow();
         let size = size.to_device_pixels(state.scale_factor);
@@ -1243,7 +1266,11 @@ impl PlatformWindow for X11Window {
         )
         .log_err()
         .map_or(Point::new(Pixels::ZERO, Pixels::ZERO), |reply| {
-            Point::new((reply.root_x as u32).into(), (reply.root_y as u32).into())
+            let scale = self.0.state.borrow().scale_factor;
+            Point::new(
+                px(reply.win_x as f32 / scale),
+                px(reply.win_y as f32 / scale),
+            )
         })
     }
 

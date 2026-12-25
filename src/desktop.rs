@@ -1,157 +1,86 @@
-#![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
-use std::{cell::Cell, mem::*, path::PathBuf, ptr::*};
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    System::LibraryLoader::*,
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+use std::{
+    cell::Cell,
+    io::Write,
+    path::{Path, PathBuf},
 };
-pub const W: i32 = 402;
-pub const H: i32 = 472;
+
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+pub use win32::*;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::*;
+
+pub const W: i32 = 810;
+pub const H: i32 = 540;
 pub const GAP: i32 = 5;
-const TRAY: u32 = WM_APP + 43;
-pub const REVEAL: u32 = WM_APP + 44;
 pub const TITLE: &str = "LitePulse · 性能悬浮窗";
 thread_local! {
 static CODE:Cell<i32>=const{Cell::new(0)};
-static GRAB:Cell<Option<(i32,i32)>>=const{Cell::new(None)};
-static STRIP:Cell<(i32,i32,i32,i32)>=const{Cell::new((0,0,0,0))};
-static LOCKED:Cell<bool>=const{Cell::new(false)};
-static CLICK:Cell<u64>=const{Cell::new(0)};
-static LAST:Cell<u64>=const{Cell::new(0)};
-static NEED:Cell<u64>=const{Cell::new(0)};
-}
-pub fn clock() -> u64 {
-    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
-}
-pub fn dirty() {
-    NEED.set(clock() + 45)
-}
-pub fn pointer() -> (i32, i32) {
-    unsafe {
-        let mut p = zeroed();
-        GetCursorPos(&mut p);
-        (p.x, p.y)
-    }
 }
 pub fn take() -> i32 {
     CODE.replace(0)
 }
-pub fn grabbed() -> bool {
-    GRAB.get().is_some()
-}
 pub fn inside((x, y): (i32, i32), (l, t, w, h): (i32, i32, i32, i32)) -> bool {
     x >= l && x < l + w && y >= t && y < t + h
 }
-unsafe extern "system" fn hook(
-    h: HWND,
-    m: u32,
-    w: usize,
-    l: isize,
-    _id: usize,
-    _data: usize,
-) -> isize {
-    match m {
-        WM_NCCALCSIZE => return 0,
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-        WM_NCHITTEST => {
-            return if LOCKED.get() && inside(pointer(), STRIP.get()) {
-                HTTRANSPARENT as isize
-            } else {
-                HTCLIENT as isize
-            };
-        }
-        WM_ERASEBKGND => return 1,
-        WM_PAINT if clock() > NEED.get() && clock().saturating_sub(LAST.get()) < 1500 => {
-            ValidateRect(h, null());
-            return 0;
-        }
-        WM_PAINT => LAST.set(clock()),
-        REVEAL => {
-            CODE.set(20);
-            return 0;
-        }
-        TRAY => {
-            match l as u32 {
-                WM_LBUTTONUP => CODE.set(20),
-                WM_RBUTTONUP => CODE.set(21),
-                _ => {}
-            }
-            return 0;
-        }
-        WM_CLOSE => {
-            CODE.set(99);
-            return 0;
-        }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            CODE.set(23);
-            return 0;
-        }
-        WM_RBUTTONUP => {
-            CODE.set(22);
-            return 0;
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if inside(pointer(), STRIP.get()) => {
-            let now = clock();
-            let prev = CLICK.replace(now);
-            if m == WM_LBUTTONDBLCLK || now.saturating_sub(prev) < GetDoubleClickTime() as u64 {
-                CLICK.set(0);
-                CODE.set(4);
-                return 0;
-            }
-            let pt = pointer();
-            let mut r: RECT = zeroed();
-            GetWindowRect(h, &mut r);
-            GRAB.set(Some((pt.0 - r.left, pt.1 - r.top)));
-            SetCapture(h);
-            return 0;
-        }
-        WM_MOUSEMOVE if grabbed() => {
-            if let Some((dx, dy)) = GRAB.get() {
-                let (x, y) = pointer();
-                let mut r: RECT = zeroed();
-                GetWindowRect(h, &mut r);
-                if x - dx == r.left && y - dy == r.top {
-                    return 0;
-                }
-                let mut b = STRIP.get();
-                b.0 += x - dx - r.left;
-                b.1 += y - dy - r.top;
-                STRIP.set(b);
-                SetWindowPos(
-                    h,
-                    null_mut(),
-                    x - dx,
-                    y - dy,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                CLICK.set(0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP | WM_CAPTURECHANGED if grabbed() => {
-            GRAB.set(None);
-            ReleaseCapture();
-            CODE.set(24);
-            return 0;
-        }
-        _ => {}
-    }
-    DefSubclassProc(h, m, w, l)
+pub fn send(code: i32) {
+    CODE.set(code)
 }
+#[cfg(windows)]
 fn config_path() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
         .join("MixMeter")
         .join("position.ini")
 }
+
+#[derive(Copy, Clone)]
+struct Area {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+// The render tree uses rem units, so geometry, text and hit targets shrink
+// together on high-DPI displays with a small logical work area.
+fn panel_zoom(area: Area, dpi: f32) -> f32 {
+    let x = (area.right - area.left) as f32 / (W as f32 * dpi);
+    let y = (area.bottom - area.top) as f32 / (H as f32 * dpi);
+    x.min(y).clamp(0.1, 1.)
+}
+
+// Try below and above first, then either side on short displays. If no
+// side fits, the open pane temporarily covers the strip.
+fn pane_position(
+    area: Area,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (pw, ph, gap): (i32, i32, i32),
+) -> (i32, i32) {
+    let cx = (x + (w - pw) / 2).min(area.right - pw).max(area.left);
+    let cy = (y + (h - ph) / 2).min(area.bottom - ph).max(area.top);
+    if y + h + gap + ph <= area.bottom {
+        (cx, y + h + gap)
+    } else if y - gap - ph >= area.top {
+        (cx, y - gap - ph)
+    } else if x + w + gap + pw <= area.right {
+        (x + w + gap, cy)
+    } else if x - gap - pw >= area.left {
+        (x - gap - pw, cy)
+    } else {
+        (cx, cy)
+    }
+}
+
 pub struct Desk {
+    #[cfg(windows)]
     pub hwnd: isize,
-    pub mini: bool,
-    pub gpu: bool,
-    pub net: bool,
+    pub layout: Layout,
+    pub zoom: f32,
+    width_limit: i32,
     pub lock: bool,
     pub panel: bool,
     pub hover: bool,
@@ -166,18 +95,41 @@ pub struct Desk {
     pub pane: (i32, i32, i32, i32),
     pub top: bool,
     pub test: bool,
-    pub tiny: bool,
 }
 impl Desk {
     pub fn new(test: bool) -> Self {
         let data = std::fs::read_to_string(config_path()).unwrap_or_default();
-        let vals: Vec<_> = data
+        Self::from_config(test, &data)
+    }
+    fn from_config(test: bool, data: &str) -> Self {
+        let mut lines = data.lines();
+        let vals: Vec<_> = lines
+            .next()
+            .unwrap_or_default()
             .trim()
             .split(',')
             .map(|s| s.parse::<i32>().unwrap_or(0))
             .collect();
         let get = |idx: usize, fallback: i32| vals.get(idx).copied().unwrap_or(fallback);
+        // Older configurations stored one line per size after the position
+        // flags. Import only the active line, preserving custom module styles.
+        let (index, style) = if get(3, 1) == 0 {
+            (2, Style::Trend)
+        } else if get(12, 1) == 0 {
+            (1, Style::Ring)
+        } else {
+            (0, Style::Number)
+        };
+        let layout = lines
+            .clone()
+            .nth(index)
+            .and_then(Layout::decode)
+            .or_else(|| lines.find_map(Layout::decode))
+            .unwrap_or_else(|| {
+                Layout::from_flags(get(4, 1) != 0, index == 2 && get(5, 1) != 0, style)
+            });
         Self {
+            #[cfg(windows)]
             hwnd: 0,
             x: get(0, 0)
                 + if vals.len() == 11 && get(3, 1) == 1 {
@@ -187,15 +139,14 @@ impl Desk {
                 },
             y: get(1, 0),
             centered: get(2, 1) != 0,
-            mini: get(3, 1) != 0,
-            gpu: get(4, 1) != 0,
-            net: get(5, 1) != 0,
-            lock: get(6, 0) != 0,
-            alpha: get(7, 82).clamp(50, 100),
-            panel: get(8, 0) != 0,
+            layout,
+            zoom: 1.,
+            width_limit: 1920,
+            lock: cfg!(windows) && get(6, 0) != 0,
+            alpha: get(7, 90).clamp(50, 100),
+            panel: get(8, 1) != 0,
             hover: get(9, 1) != 0,
             mem: get(10, 0) != 0,
-            tiny: get(12, 1) != 0,
             scale: 1.,
             show: true,
             strip: (0, 0, 0, 0),
@@ -208,181 +159,190 @@ impl Desk {
         if self.test {
             return;
         }
+        let _ = self.save_to(&config_path());
+    }
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        // Preserve the other layouts before the first single-layout save.
+        if let Ok(old) = std::fs::read_to_string(path)
+            && old
+                .lines()
+                .skip(1)
+                .filter(|s| s.contains('|'))
+                .nth(1)
+                .is_some()
+        {
+            let backup = path.with_extension("legacy.ini");
+            if !backup.exists() {
+                std::fs::File::create_new(backup)?.write_all(old.as_bytes())?;
+            }
+        }
+        std::fs::write(path, self.config())
+    }
+    fn config(&self) -> String {
+        // Preserve the legacy position and switches on the first line.
         let a = [
             self.x,
             self.y,
             self.centered as i32,
-            self.mini as i32,
-            self.gpu as i32,
-            self.net as i32,
+            1, // Legacy readers should use the first layout line.
+            self.layout.has(Metric::Gpu) as i32,
+            (self.layout.has(Metric::Down) || self.layout.has(Metric::Up)) as i32,
             self.lock as i32,
             self.alpha,
             self.panel as i32,
             self.hover as i32,
             self.mem as i32,
             1, // Reserved for old settings files.
-            self.tiny as i32,
+            1,
         ];
-        let path = config_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, a.map(|v| v.to_string()).join(","));
+        format!(
+            "{}\n{}",
+            a.map(|v| v.to_string()).join(","),
+            self.layout.encode()
+        )
+    }
+    pub fn geometry(&self) -> Geometry {
+        self.layout.geometry(self.width_limit)
     }
     pub fn sw(&self) -> i32 {
-        let n = if self.gpu { 3 } else { 2 };
-        if self.mini && self.tiny {
-            64 * n
-        } else if self.mini {
-            85 * n
-        } else {
-            119 * n + if self.net { 108 } else { 0 }
-        }
+        self.geometry().width
     }
     pub fn sh(&self) -> i32 {
-        if self.mini && self.tiny {
-            26
-        } else if self.mini {
-            34
-        } else {
-            44
+        self.geometry().height
+    }
+
+    fn layout_window(&mut self, area: Area, dpi: f32, open: bool) -> (i32, i32, i32, i32) {
+        self.zoom = panel_zoom(area, dpi);
+        self.scale = dpi * self.zoom;
+        self.width_limit = ((area.right - area.left) as f32 / self.scale).floor() as i32;
+        let s = |x: i32| (x as f32 * self.scale).round() as i32;
+        let (w, sh) = (s(self.sw()), s(self.sh()));
+        if self.centered {
+            self.x = area.left + (area.right - area.left - w) / 2;
+            self.y = area.top + s(6)
         }
-    }
-    pub fn drag_done(&mut self) {
-        let r = STRIP.get();
-        self.x = r.0;
-        self.y = r.1;
-        self.centered = false;
-    }
-    pub fn setup(&mut self, h: HWND) {
-        unsafe {
-            self.hwnd = h as isize;
-            SetWindowSubclass(h, Some(hook), 1, 0);
-            SetWindowTextW(
-                h,
-                wide(if self.test {
-                    "LitePulse · GPUI 验证"
-                } else {
-                    TITLE
-                })
-                .as_ptr(),
-            );
-            SetWindowLongW(h, GWL_STYLE, WS_POPUP as i32);
-            SetWindowLongW(
-                h,
-                GWL_EXSTYLE,
-                GetWindowLongW(h, GWL_EXSTYLE) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as i32,
-            );
-            if !self.test {
-                self.tray(true)
-            }
-            self.place(false)
+        if self.test {
+            self.x = area.left + 45;
+            self.y = area.top + 60;
         }
-    }
-    pub fn tray(&self, on: bool) {
-        unsafe {
-            let mut data: NOTIFYICONDATAW = zeroed();
-            data.cbSize = size_of_val(&data) as _;
-            data.hWnd = self.hwnd as _;
-            data.uID = 42;
-            data.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
-            data.uCallbackMessage = TRAY;
-            data.hIcon = LoadIconW(GetModuleHandleW(null()), 1usize as _);
-            if data.hIcon.is_null() {
-                data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-            }
-            let tip = wide("LitePulse  ·  左键显示并解锁，右键设置");
-            data.szTip[..tip.len()].copy_from_slice(&tip);
-            Shell_NotifyIconW(if on { NIM_ADD } else { NIM_DELETE }, &data);
-        }
-    }
-    pub fn place(&mut self, open: bool) {
-        unsafe {
-            let h = self.hwnd as HWND;
-            let monitor = MonitorFromPoint(
-                POINT {
-                    x: self.x,
-                    y: self.y,
-                },
-                if self.centered {
-                    MONITOR_DEFAULTTOPRIMARY
-                } else {
-                    MONITOR_DEFAULTTONEAREST
-                },
-            );
-            let mut info: MONITORINFO = zeroed();
-            info.cbSize = size_of_val(&info) as _;
-            GetMonitorInfoW(monitor, &mut info);
-            let area = info.rcWork;
-            self.scale = (GetDpiForWindow(h) as f32 / 96.).max(1.);
-            let s = |x: i32| (x as f32 * self.scale).round() as i32;
-            let (w, sh) = (s(self.sw()), s(self.sh()));
-            if self.centered {
-                self.x = area.left + (area.right - area.left - w) / 2;
-                self.y = area.top + s(6)
-            }
-            if self.test {
-                self.x = area.left + 45;
-                self.y = area.top + 60;
-            }
-            self.x = self.x.max(area.left).min(area.right - w);
-            self.y = self.y.max(area.top).min(area.bottom - sh);
-            let px = (self.x + (w - s(W)) / 2)
-                .max(area.left)
-                .min(area.right - s(W));
-            self.top = self.y + sh + s(GAP + H) <= area.bottom;
-            let py = if self.top {
-                self.y + sh + s(GAP)
-            } else {
-                self.y - s(GAP + H)
-            };
-            self.strip = (self.x, self.y, w, sh);
-            self.pane = (px, py, s(W), s(H));
-            STRIP.set(self.strip);
-            LOCKED.set(self.lock);
-            let (x, y, cw, ch) = if open {
-                let x = px.min(self.x);
-                let y = py.min(self.y);
-                (
-                    x,
-                    y,
-                    (px + s(W)).max(self.x + w) - x,
-                    (py + s(H)).max(self.y + sh) - y,
-                )
-            } else {
-                self.strip
-            };
-            dirty();
-            let flags = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-            let desired = if self.lock && !open {
-                flags | WS_EX_TRANSPARENT
-            } else {
-                flags & !WS_EX_TRANSPARENT
-            };
-            if flags != desired {
-                SetWindowLongW(h, GWL_EXSTYLE, desired as i32);
-            }
-            SetWindowPos(
-                h,
-                HWND_TOPMOST,
+        self.x = self.x.max(area.left).min(area.right - w);
+        self.y = self.y.max(area.top).min(area.bottom - sh);
+        let (pw, ph) = (s(W), s(H).min(area.bottom - area.top));
+        self.strip = (self.x, self.y, w, sh);
+        let (px, py) = pane_position(area, self.strip, (pw, ph, s(GAP)));
+        self.top = py >= self.y + sh;
+        self.pane = (px, py, pw, ph);
+        if open {
+            let x = px.min(self.x);
+            let y = py.min(self.y);
+            (
                 x,
                 y,
-                cw,
-                ch,
-                SWP_NOACTIVATE
-                    | SWP_FRAMECHANGED
-                    | if self.show {
-                        SWP_SHOWWINDOW
-                    } else {
-                        SWP_HIDEWINDOW
-                    },
-            );
+                (px + pw).max(self.x + w) - x,
+                (py + ph).max(self.y + sh) - y,
+            )
+        } else {
+            self.strip
         }
     }
 }
-pub fn send(code: i32) {
-    CODE.set(code)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_fits_short_displays_and_offset_monitors() {
+        let work = Area {
+            left: -1280,
+            top: 50,
+            right: 0,
+            bottom: 770,
+        };
+        let size = (402, 556, GAP);
+        let panel = |x, y| pane_position(work, (x, y, 192, 26), size);
+        assert_eq!(panel(-1280, 50), (-1280, 81));
+        assert_eq!(panel(-192, 744), (-402, 183));
+        assert_eq!(panel(-1280, 400), (-1083, 135));
+        assert_eq!(panel(-192, 400), (-599, 135));
+        let small = Area {
+            left: 0,
+            top: 0,
+            right: 900,
+            bottom: 560,
+        };
+        assert_eq!(pane_position(small, (220, 280, 465, 44), size), (251, 4));
+    }
 }
-pub fn invalidate(hwnd: isize) {
-    unsafe {
-        InvalidateRect(hwnd as HWND, null(), 0);
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    #[test]
+    fn migrates_legacy_flags_and_keeps_edits() {
+        let mut desk = Desk::from_config(true, "42,12,0,1,0,1,0,65,0,1,1,1,0");
+        assert_eq!(desk.layout.encode(), "0|cpu:1,ram:1");
+        desk.layout.edit(Edit::Toggle(Metric::CpuFan));
+        desk.layout.edit(Edit::Split);
+        let saved = Desk::from_config(true, &desk.config());
+        assert_eq!(desk.layout, saved.layout);
+        assert_eq!(
+            (saved.x, saved.y, saved.alpha, saved.panel, saved.mem),
+            (42, 12, 65, false, true)
+        );
+    }
+    #[test]
+    fn imports_active_layout_and_saves_only_one() {
+        let layouts = ["1|ram:2,cpu:3", "0|gpu_temp:1", "1|down:3,up:0,gpu:2"];
+        for (mini, tiny, index) in [(1, 1, 0), (1, 0, 1), (0, 1, 2), (0, 0, 2)] {
+            let data = format!(
+                "42,12,0,{mini},1,1,0,65,1,1,1,1,{tiny}\n{}",
+                layouts.join("\n")
+            );
+            let desk = Desk::from_config(true, &data);
+            assert_eq!(desk.layout.encode(), layouts[index]);
+            let saved = desk.config();
+            assert_eq!(saved.lines().count(), 2);
+            assert_eq!(Desk::from_config(true, &saved).layout, desk.layout);
+        }
+    }
+    #[test]
+    fn keeps_original_file_when_converting_multiple_layouts() {
+        let path = std::env::temp_dir().join(format!(
+            "litepulse-settings-{}-{}.ini",
+            std::process::id(),
+            clock()
+        ));
+        let backup = path.with_extension("legacy.ini");
+        let data = "42,12,0,0,1,1,0,65,1,1,1,1,0\n0|gpu:1\n1|ram:0\n0|cpu:2";
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+        let mut desk = Desk::from_config(true, data);
+        desk.save_to(&path).unwrap();
+        desk.layout.edit(Edit::Toggle(Metric::Ram));
+        desk.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), data);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), desk.config());
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn dashboard_fits_high_dpi_work_area() {
+        for (w, h, dpi) in [(1280, 680, 1.5), (1024, 720, 1.25), (1920, 1032, 1.)] {
+            let scale = dpi
+                * panel_zoom(
+                    Area {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
+                    dpi,
+                );
+            assert!((W as f32 * scale).round() as i32 <= w);
+            assert!((H as f32 * scale).round() as i32 <= h);
+        }
     }
 }

@@ -1,30 +1,34 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 mod design;
 mod desktop;
+mod modules;
 mod stats;
 use desktop::*;
 use gpui::{
     App, Application, Bounds, Timer, WindowBackgroundAppearance, WindowBounds, WindowKind,
     WindowOptions, point, prelude::*, px, size,
 };
+use modules::*;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use stats::*;
 use std::{cell::RefCell, rc::Rc, time::Duration};
+#[cfg(windows)]
 use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 // Exact critically damped spring updates keep velocity across reversals.
-// Indices 0..=4 match the settings switches in display order.
+// Indices 0..=2 match the settings switches in display order.
 const BACK: usize = 0;
-const MODE: usize = 6;
-const ALPHA_TAB: usize = 7;
-const OPACITY: usize = 8;
-const SORT: usize = 9;
-const ENTER: usize = 10;
-const REVEAL_PANEL: usize = 11;
-const COUNT: usize = 12;
+const ALPHA_TAB: usize = 3;
+const OPACITY: usize = 4;
+const SORT: usize = 5;
+const ENTER: usize = 6;
+const REVEAL_PANEL: usize = 7;
+const COUNT: usize = 8;
 struct Motion {
     v: [f32; COUNT],
     speed: [f32; COUNT],
@@ -32,19 +36,9 @@ struct Motion {
 impl Motion {
     fn targets(d: &Desk, open: bool) -> [f32; COUNT] {
         let mut v = [0.; COUNT];
-        for (i, enabled) in [d.panel, d.gpu, d.net && !d.mini, d.hover, d.lock]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, enabled) in [d.panel, d.hover, d.lock].into_iter().enumerate() {
             v[i] = if enabled { 1. } else { 0. };
         }
-        v[MODE] = if !d.mini {
-            2.
-        } else if d.tiny {
-            0.
-        } else {
-            1.
-        };
         v[ALPHA_TAB] = [50, 65, 82, 90, 100]
             .iter()
             .position(|n| *n == d.alpha)
@@ -94,8 +88,15 @@ struct Widget {
     desk: Rc<RefCell<Desk>>,
     stats: Stats,
     tasks: Tasks,
+    drive_page: usize,
+    show_processes: bool,
+    process_page: usize,
+    appearance: bool,
+    module_page: usize,
+    edit: Option<Edit>,
+    history: History,
     settings: bool,
-    settings_until: u64,
+    hold_until: u64,
     progress: f32,
     open: bool,
     extended: bool,
@@ -109,9 +110,14 @@ struct Widget {
     delay_until: u64,
 }
 impl Widget {
-    fn init(d: Rc<RefCell<Desk>>, cx: &mut gpui::Context<Self>) -> Self {
+    fn init(d: Rc<RefCell<Desk>>, _window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Self {
         let now = clock();
+        if !d.borrow().test {
+            send(31);
+        }
+        #[cfg(windows)]
         let desk = d.clone();
+        #[cfg(windows)]
         cx.spawn(async move |this, cx| {
             Timer::after(Duration::from_millis(20)).await;
             desk.borrow_mut().place(false);
@@ -137,14 +143,48 @@ impl Widget {
             }
         })
         .detach();
+
+        #[cfg(unix)]
+        cx.spawn_in(_window, async move |this, cx| {
+            loop {
+                let Ok(ms) = this.update_in(cx, |v, window, cx| {
+                    v.desk.borrow_mut().observe_window(window, v.extended);
+                    let code = take();
+                    if code == 99 {
+                        cx.quit();
+                        return 100;
+                    }
+                    let (resize, ms, repaint) = v.pulse(code, cx);
+                    if let Some(open) = resize {
+                        let frame = v.desk.borrow_mut().frame(window.display(cx), open);
+                        window.request_bounds(frame);
+                    }
+                    if repaint || resize.is_some() {
+                        window.refresh();
+                    }
+                    ms
+                }) else {
+                    break;
+                };
+                Timer::after(Duration::from_millis(ms)).await;
+            }
+        })
+        .detach();
         Self {
             motion: Motion::new(&d.borrow()),
             animate_sample: false,
             desk: d.clone(),
             stats: Stats::new(),
             tasks: Tasks::default(),
+            drive_page: 0,
+            show_processes: false,
+            process_page: 0,
+            appearance: false,
+            module_page: 0,
+            edit: None,
+            history: History::default(),
             settings: false,
-            settings_until: 0,
+            hold_until: 0,
             progress: 0.,
             open: false,
             extended: false,
@@ -165,13 +205,24 @@ impl Widget {
         let mut d = self.desk.borrow_mut();
         let mut redraw = code != 0;
         let mut resize = None;
-        if code == 21 || code == 22 {
-            self.settings = code == 21 || !self.settings;
-            self.settings_until = now + if code == 21 { 3600 } else { 650 };
-            d.show = true;
-            if !self.settings {
-                self.delay_until = now + 500
+        if matches!(code, 20 | 22 | 31) {
+            // Startup, tray, strip and "查看概览" all open the same page.
+            if code == 20 && d.lock {
+                d.lock = false;
+                d.save();
+                resize = Some(true);
             }
+            d.show = true;
+            self.settings = false;
+            self.show_processes = false;
+            self.process_page = 0;
+            self.hold_until = now + 3600;
+            self.left = 0;
+            self.delay_until = 0;
+            self.process = 0;
+        } else if code == 21 {
+            self.settings = true;
+            self.hold_until = now + 750;
         } else if code != 0 {
             let old = d.sw();
             match code {
@@ -183,32 +234,23 @@ impl Widget {
                     d.y = 0
                 }
                 3 => d.lock = !d.lock,
-                4 => d.mini = !d.mini,
                 5 => d.panel = !d.panel,
-                6 => d.gpu = !d.gpu,
-                7 => {
-                    d.net = d.mini || !d.net;
-                    d.mini = false
+                30 => {
+                    if let Some(edit) = self.edit.take() {
+                        let layout = &mut d.layout;
+                        if let Some(index) = layout.edit(edit) {
+                            self.module_page = index / MODULE_ROWS;
+                        }
+                        self.module_page =
+                            self.module_page.min((layout.items.len() - 1) / MODULE_ROWS);
+                    }
                 }
-                10 => {
-                    d.mini = true;
-                    d.tiny = true
-                }
-                11 => {
-                    d.mini = true;
-                    d.tiny = false
-                }
-                12 => d.mini = false,
                 8 => d.hover = !d.hover,
-                20 => {
-                    d.lock = false;
-                    d.show = true
-                }
                 24 => d.drag_done(),
                 150..=200 => d.alpha = code - 100,
                 _ => {}
             }
-            if matches!(code, 4 | 6 | 7 | 10..=12) {
+            if code == 30 {
                 self.motion.v[ENTER] = 0.;
                 self.motion.speed[ENTER] = 0.;
             }
@@ -217,16 +259,17 @@ impl Widget {
             }
             if code == 25 {
                 self.settings = true;
-                self.settings_until = 0;
+                self.hold_until = 0;
                 self.left = now.saturating_sub(400);
                 self.open = false;
                 self.delay_until = now + 640;
                 self.entered = 0;
-            } else if self.settings && matches!(code,3..=12|150..=200) {
+            } else if self.settings && matches!(code, 3 | 5 | 8 | 30 | 150..=200) {
                 resize = Some(true);
-                self.settings_until = now + 750;
+                self.hold_until = now + 750;
                 d.save();
             } else {
+                self.hold_until = 0;
                 self.settings = false;
                 self.extended = false;
                 self.open = false;
@@ -241,19 +284,25 @@ impl Widget {
                 d.save();
             }
         }
+        if d.test && now - self.start > 21000 {
+            std::process::exit(0)
+        }
         if !d.show {
             return (resize, 160, false);
         }
         let p = pointer();
         let in_strip = inside(p, d.strip);
         let mut rect = d.pane;
-        rect.1 -= 7;
-        rect.3 += 14;
+        let padding = ((GAP + 2) as f32 * d.scale).ceil() as i32;
+        rect.0 -= padding;
+        rect.1 -= padding;
+        rect.2 += padding * 2;
+        rect.3 += padding * 2;
         let old = self.open;
-        if self.settings && self.settings_until == 0 && !self.open {
+        if self.settings && self.hold_until == 0 && !self.open {
             self.entered = 0;
         } else if self.settings
-            && (in_strip || inside(p, rect) || now < self.settings_until)
+            && (in_strip || inside(p, rect) || now < self.hold_until)
             && !grabbed()
         {
             self.open = true;
@@ -265,13 +314,18 @@ impl Widget {
             if now - self.left > 380 || grabbed() {
                 self.open = false;
             }
+        } else if now < self.hold_until && !grabbed() {
+            // Allow time to reach the pane from the tray. Once the pointer
+            // arrives, the usual leave delay applies, even with hover off.
+            self.open = true;
+            self.left = 0;
+            if in_strip || (self.extended && inside(p, rect)) {
+                self.hold_until = 0;
+            }
         } else if d.test {
             let t = now - self.start;
             self.open = t > 550 && t < 14000;
-            if t > 21000 {
-                std::process::exit(0)
-            }
-        } else if grabbed() || !d.hover || now < self.delay_until {
+        } else if grabbed() || (!d.hover && !self.extended) || now < self.delay_until {
             self.open = false;
             self.entered = 0
         } else if in_strip || (self.extended && inside(p, rect)) {
@@ -292,6 +346,7 @@ impl Widget {
             }
         }
         if self.open && !self.extended {
+            self.show_processes = false;
             self.extended = true;
             resize = Some(true);
             self.process = 0;
@@ -307,14 +362,20 @@ impl Widget {
             redraw = true
         }
         let previous = self.stats.val;
-        if self.stats.poll(self.extended, false) {
+        let sensors = d
+            .layout
+            .items
+            .iter()
+            .any(|item| item.metric.needs_sensors());
+        if self.stats.poll(self.extended && !self.settings, sensors) {
+            self.history.record(&self.stats);
             self.previous = previous;
             self.sample = now;
             self.animate_sample = (self.extended && !self.settings)
-                || !d.mini
-                || (!d.tiny
-                    && (0..if d.gpu { 3 } else { 2 })
-                        .any(|i| (self.stats.val[i] - self.previous[i]).abs() >= 2.));
+                || d.layout
+                    .items
+                    .iter()
+                    .any(|item| item.style != Style::Number);
             redraw = true;
         }
         if !self.settings
@@ -329,6 +390,10 @@ impl Widget {
         {
             self.tasks.refresh(d.mem);
             self.process = now;
+            redraw = true;
+        }
+        #[cfg(unix)]
+        if self.tasks.poll(d.mem) {
             redraw = true;
         }
         let tween = moving || (self.animate_sample && now - self.sample < 212);
@@ -350,8 +415,22 @@ impl Widget {
     }
 }
 fn main() {
+    let test = std::env::args().any(|a| a == "--check");
+    #[cfg(unix)]
+    let _lock = if test {
+        None
+    } else {
+        match instance_lock() {
+            Ok(None) => return,
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("LitePulse: {e}");
+                None
+            }
+        }
+    };
+    #[cfg(windows)]
     unsafe {
-        let test = std::env::args().any(|a| a == "--check");
         std::panic::set_hook(Box::new(move |e| {
             if test {
                 let _ = std::fs::write("panic.log", e.to_string());
@@ -374,37 +453,50 @@ fn main() {
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
-        let d = Rc::new(RefCell::new(Desk::new(test)));
-        Application::new().run(move |cx: &mut App| {
-            let sz = size(px(d.borrow().sw() as f32), px(d.borrow().sh() as f32));
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    sz,
-                ))),
-                kind: WindowKind::PopUp,
-                titlebar: None,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                focus: false,
-                show: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            };
-            let copy = d.clone();
-            cx.open_window(opts, move |window, cx| {
-                if let RawWindowHandle::Win32(win) =
-                    HasWindowHandle::window_handle(&*window).unwrap().as_raw()
-                {
-                    copy.borrow_mut().hwnd = win.hwnd.get();
-                }
-                cx.new(|cx| Widget::init(copy, cx))
-            })
-            .unwrap();
+    }
+    let d = Rc::new(RefCell::new(Desk::new(test)));
+    Application::new().run(move |cx: &mut App| {
+        #[cfg(windows)]
+        let bounds = Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(d.borrow().sw() as f32), px(d.borrow().sh() as f32)),
+        );
+        #[cfg(unix)]
+        let bounds = d.borrow_mut().frame(cx.primary_display(), false);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            #[cfg(unix)]
+            app_id: Some("LitePulse".into()),
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            is_movable: cfg!(unix),
+            is_resizable: false,
+            is_minimizable: false,
+            focus: false,
+            show: cfg!(unix),
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let copy = d.clone();
+        cx.open_window(opts, move |window, cx| {
+            #[cfg(windows)]
+            if let RawWindowHandle::Win32(win) =
+                HasWindowHandle::window_handle(&*window).unwrap().as_raw()
+            {
+                copy.borrow_mut().hwnd = win.hwnd.get();
+            }
+            #[cfg(unix)]
+            window.set_window_title(TITLE);
+            cx.new(|cx| Widget::init(copy, window, cx))
+        })
+        .unwrap();
+        #[cfg(windows)]
+        {
             let handle = d.borrow().hwnd as HWND;
             d.borrow_mut().setup(handle);
-            cx.on_window_closed(|cx| cx.quit()).detach();
-        })
-    }
+        }
+        cx.on_window_closed(|cx| cx.quit()).detach();
+    })
 }

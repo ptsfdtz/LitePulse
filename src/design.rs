@@ -1,4 +1,15 @@
+mod dashboard;
+mod icons;
+mod settings;
+mod strip;
+
 use super::*;
+use gpui::{Rems, rems};
+use icons::{Icon, icon};
+use modules::Metric::*;
+fn unit(n: f32) -> Rems {
+    rems(n / 16.)
+}
 use gpui::{Context, Div, FontWeight, MouseButton, PathBuilder, Window, canvas, div, rgb, rgba};
 const INK: u32 = 0xf2f6ff;
 const FAINT: u32 = 0x9caabd;
@@ -6,10 +17,27 @@ const MINT: u32 = 0x62ebc2;
 const BLUE: u32 = 0x8dbbff;
 const GOLD: u32 = 0xffc080;
 const GRID: u32 = 0x2c3544;
-const COLORS: [u32; 3] = [MINT, BLUE, GOLD];
-const NAMES: [&str; 3] = ["CPU", "RAM", "GPU"];
+const VIOLET: u32 = 0xc1abff;
+const RED: u32 = 0xff8b98;
+const PANEL: u32 = 0x0d141e;
+const CARD: u32 = 0x17212e;
+const HOVER: u32 = 0x2a3a4e;
+
+fn accent(metric: Metric) -> u32 {
+    match metric {
+        Cpu | CpuTemp | CpuPower | CpuFan | CpuMhz | Down => MINT,
+        Gpu | GpuTemp | GpuPower | GpuFan | GpuMhz | Vram | VramPercent => GOLD,
+        Fps | Frame | Read | Write => VIOLET,
+        Ram | RamGb | Up | SystemTemp | SystemFan => BLUE,
+    }
+}
 fn box_at(x: f32, y: f32, w: f32, h: f32) -> Div {
-    div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))
+    div()
+        .absolute()
+        .left(unit(x))
+        .top(unit(y))
+        .w(unit(w))
+        .h(unit(h))
 }
 fn text(
     x: f32,
@@ -21,15 +49,38 @@ fn text(
     bold: bool,
     right: bool,
 ) -> Div {
-    let mut el = box_at(x, y, w, 21.)
+    row_text(x, y, w, 22., t, s, c, bold, right)
+}
+
+// Use the control's full height as the line box. Text and icons can then
+// share a center without font- or DPI-specific top offsets.
+fn row_text(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    t: impl Into<String>,
+    s: f32,
+    c: u32,
+    bold: bool,
+    right: bool,
+) -> Div {
+    let mut el = box_at(x, y, w, h)
         .flex()
         .items_center()
         .overflow_hidden()
-        .font_family("Segoe UI")
-        .text_size(px(s))
-        .line_height(px(20.))
+        .font_family(if cfg!(windows) {
+            "Segoe UI"
+        } else {
+            ".SystemUIFont"
+        })
+        .text_size(unit(s))
+        .line_height(unit(h))
         .text_color(rgb(c))
         .whitespace_nowrap();
+    el.text_style()
+        .get_or_insert_with(Default::default)
+        .optical_center = Some(true);
     if bold {
         el = el.font_weight(FontWeight::SEMIBOLD)
     }
@@ -39,15 +90,15 @@ fn text(
     el.child(t.into())
 }
 fn bar(x: f32, y: f32, w: f32, h: f32, c: u32) -> Div {
-    box_at(x, y, w, h).rounded(px(h * 0.5)).bg(rgb(c))
+    box_at(x, y, w, h).rounded(unit(h * 0.5)).bg(rgb(c))
 }
-fn fine(x: f32, y: f32, w: f32, t: impl Into<String>, s: f32, c: u32, r: bool) -> Div {
+fn fine(x: f32, w: f32, h: f32, t: impl Into<String>, s: f32, c: u32) -> Div {
     let t = t.into();
-    let mut group = box_at(x, y, w, 21.);
-    for (a, b) in [(-0.9, 0.), (0.9, 0.), (0., -0.9), (0., 1.1)] {
-        group = group.child(text(a, b, w, t.clone(), s, 0x0a111d, true, r).opacity(0.82))
+    let mut group = box_at(x, 0., w, h);
+    for (a, b) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
+        group = group.child(row_text(a, b, w, h, t.clone(), s, 0x0a111d, true, false).opacity(0.82))
     }
-    group.child(text(0., 0., w, t, s, c, true, r))
+    group.child(row_text(0., 0., w, h, t, s, c, true, false))
 }
 fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
     canvas(
@@ -90,53 +141,52 @@ fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
     )
     .size_full()
 }
-fn gauge(n: f32, c: u32) -> impl IntoElement {
+
+// The small strip uses a full ring. Large dials have an opening for the label.
+fn gauge(n: f32, c: u32, dial: bool) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |r, _, w, _| {
-            let track = rgba((c << 8) | 90);
-            for (v, cl, sz) in [
-                (1., rgba(0x0b1421dd), 4.),
-                (1., track, 2.3),
-                ((n / 100.).clamp(0., 1.), rgb(c), 2.7),
-            ] {
-                if v == 0. {
+        move |rect, _, window, _| {
+            let width = f32::from(rect.size.width);
+            let half = width * 0.5;
+            let stroke = width * if dial { 0.078 } else { 0.155 };
+            let radius = half - stroke * 0.64;
+            let center = rect.origin + point(px(half), px(half));
+            let (start, span) = if dial {
+                (135_f32, 270_f32)
+            } else {
+                (-90., 360.)
+            };
+            let at = |t: f32| {
+                let theta = (start + span * t).to_radians();
+                center + point(px(radius * theta.cos()), px(radius * theta.sin()))
+            };
+            for (fraction, color) in [(1., blend(GRID, c, 0.12)), ((n / 100.).clamp(0., 1.), c)] {
+                if fraction <= 0. {
                     continue;
                 }
-                let mut path = PathBuilder::stroke(px(sz));
-                let segments = (32. * v).ceil().max(1.) as usize;
-                for i in 0..=segments {
-                    let theta = std::f32::consts::TAU * (i as f32 / segments as f32 * v - 0.25);
-                    let pos =
-                        r.origin + point(px(8. + 6. * theta.cos()), px(8. + 6. * theta.sin()));
-                    if i == 0 {
-                        path.move_to(pos)
-                    } else {
-                        path.line_to(pos)
-                    }
+                let count = (fraction * if dial { 82. } else { 32. }).ceil() as usize;
+                let mut path = PathBuilder::stroke(px(stroke));
+                path.move_to(at(0.));
+                for i in 1..=count {
+                    path.line_to(at(fraction * i as f32 / count as f32));
                 }
                 if let Ok(p) = path.build() {
-                    w.paint_path(p, cl)
+                    window.paint_path(p, rgb(color));
+                }
+                if dial {
+                    for t in [0., fraction] {
+                        let r = px(stroke * 0.5);
+                        let bounds = Bounds::new(at(t) - point(r, r), size(px(stroke), px(stroke)));
+                        window.paint_quad(gpui::fill(bounds, rgb(color)).corner_radii(r));
+                    }
                 }
             }
         },
     )
     .size_full()
 }
-// Consistent anchors at every percentage. Numbers grow to the right.
-fn divider(x: f32, mid: f32, height: f32) -> Div {
-    bar(x, mid - height * 0.5, 1., height, 0x90a0b6).opacity(0.38)
-}
-fn strip_value(x: f32, mid: f32, n: f32, small: bool) -> Div {
-    let digits = if n.round() >= 100. {
-        if small { 11.5 } else { 12. }
-    } else if small {
-        12.5
-    } else {
-        13.5
-    };
-    fine(x, mid - 11., 34., percent(n), digits, INK, false)
-}
+
 fn blend(a: u32, b: u32, t: f32) -> u32 {
     let mut out = 0;
     for shift in [0, 8, 16] {
@@ -146,104 +196,83 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
     }
     out
 }
-impl Widget {
-    fn strip(&self, d: &Desk, x: f32, y: f32) -> Div {
-        let width = d.sw() as f32;
-        let height = d.sh() as f32;
-        let mid = height * 0.5;
-        let count = if d.gpu { 3 } else { 2 };
-        let tiny = d.mini && d.tiny;
-        let stride = if tiny {
-            64.
-        } else if d.mini {
-            85.
-        } else {
-            119.
-        };
-        let appear = self.motion.v[ENTER];
-        let mut root =
-            box_at(x, y, width, height).opacity((0.38 + appear * 0.62) * self.motion.v[OPACITY]);
-        let back = self.motion.v[BACK];
-        if back > 0.001 {
-            root = root.child(
-                box_at(0., 0., width, height)
-                    .rounded(px(height * 0.45))
-                    .bg(rgba(0x101724f7))
-                    .border_1()
-                    .border_color(rgba(0xffffff30))
-                    .opacity(back),
-            )
-        }
-        let anim = self.interpolation();
-        for i in 0..count {
-            let left = i as f32 * stride;
-            let color = COLORS[i];
-            let n = self.stats.val[i];
-            let mut unit = box_at(left, 2. * (1. - appear), stride, height);
-            if i > 0 {
-                unit = unit.child(divider(
-                    0.,
-                    mid,
-                    if tiny {
-                        10.
-                    } else if d.mini {
-                        12.
-                    } else {
-                        18.
-                    },
-                ));
-            }
-            if !tiny {
-                let value = if self.previous[i] >= 0. && n >= 0. {
-                    self.previous[i] + (n - self.previous[i]) * anim
-                } else {
-                    n
-                };
-                unit = unit.child(box_at(5., mid - 8., 16., 16.).child(gauge(value, color)));
-            }
-            let tx = if tiny { 5. } else { 24. };
-            let vx = if tiny { 32. } else { 52. };
-            unit = unit
-                .child(fine(tx, mid - 11., 26., NAMES[i], 11., color, false))
-                .child(strip_value(vx, mid, n, tiny));
-            if !d.mini {
-                unit = unit.child(box_at(86., mid - 10., 27., 20.).child(graph(
-                    self.stats.hist[i],
-                    color,
-                    appear,
-                    anim,
-                )));
-            }
-            root = root.child(unit);
-        }
-        if !d.mini && d.net {
-            let edge = width - 108.;
-            root = root.child(divider(edge, mid, 23.));
-            for i in 0..2 {
-                let ty = mid - 19. + i as f32 * 16.;
-                root = root
-                    .child(fine(
-                        edge + 12.,
-                        ty,
-                        15.,
-                        if i == 0 { "↓" } else { "↑" },
-                        13.,
-                        COLORS[i],
-                        false,
-                    ))
-                    .child(fine(
-                        edge + 28.,
-                        ty,
-                        74.,
-                        rate(self.stats.data.net[i]),
-                        11.5,
-                        INK,
-                        false,
-                    ));
-            }
-        }
-        root
+fn capacity(used: Option<u64>, total: Option<u64>) -> String {
+    const MB: u64 = 1 << 20;
+    let Some(used) = used else {
+        return "—".into();
+    };
+    let total = total.filter(|n| *n > 0);
+    let (unit, size, digits) = match total.unwrap_or(used) {
+        n if n < 1024 * MB => ("MB", MB, 0),
+        n if n >= 1024 * 1024 * MB => ("TB", 1024 * 1024 * MB, 2),
+        n => ("GB", 1024 * MB, if n < 64 * 1024 * MB { 2 } else { 0 }),
+    };
+    let number = |bytes: u64| format!("{:.*}", digits, bytes as f64 / size as f64);
+    match total {
+        Some(all) => format!("{} / {} {unit}", number(used), number(all)),
+        None => format!("{} {unit}", number(used)),
     }
+}
+
+fn glyph(x: f32, y: f32, s: f32, kind: Icon, c: u32) -> Div {
+    box_at(x, y, s, s).child(icon(kind, c))
+}
+
+fn row_center(x: f32, y: f32, w: f32, h: f32, title: impl Into<String>, s: f32, color: u32) -> Div {
+    row_text(x, y, w, h, title, s, color, true, false).justify_center()
+}
+
+fn card(x: f32, y: f32, w: f32, h: f32) -> Div {
+    box_at(x, y, w, h)
+        .rounded(unit(15.))
+        .bg(rgb(CARD))
+        .overflow_hidden()
+}
+
+fn key(x: f32, y: f32, kind: Icon, c: u32) -> Div {
+    box_at(x, y, 26., 26.)
+        .rounded(unit(8.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(HOVER)))
+        .child(glyph(5., 5., 16., kind, c))
+}
+
+fn button(x: f32, y: f32, w: f32, title: impl Into<String>, active: bool) -> Div {
+    box_at(x, y, w, 30.)
+        .rounded(unit(9.))
+        .cursor_pointer()
+        .bg(rgb(if active { 0x1c433f } else { 0x202e40 }))
+        .hover(move |style| style.bg(rgb(if active { 0x23554e } else { HOVER })))
+        .child(row_center(
+            0.,
+            0.,
+            w,
+            30.,
+            title,
+            12.5,
+            if active { MINT } else { INK },
+        ))
+}
+
+fn brand() -> Div {
+    let mut a = box_at(19., 12., 130., 28.);
+    for (i, h) in [8., 16., 11., 20.].into_iter().enumerate() {
+        a = a.child(bar(i as f32 * 5., 14. - h * 0.5, 3., h, MINT));
+    }
+    a.child(row_text(
+        27.,
+        0.,
+        95.,
+        28.,
+        "LitePulse",
+        16.,
+        INK,
+        true,
+        false,
+    ))
+}
+
+impl Widget {
     fn interpolation(&self) -> f32 {
         let t = (clock().saturating_sub(self.sample) as f32 / 204.).min(1.);
         if !self.animate_sample {
@@ -253,247 +282,28 @@ impl Widget {
         }
     }
 
-    fn details(&self, d: &Desk, position: (f32, f32), cx: &mut Context<Self>) -> Div {
-        let s = &self.stats;
-        let p = self.progress;
-        let shift = if d.top { -1. } else { 1. } * (1. - p) * 14.;
-        let interp = self.interpolation();
-        let mut a = box_at(position.0, position.1 + shift, W as f32, H as f32)
+    fn panel(&self, d: &Desk, pos: (f32, f32), cx: &mut Context<Self>) -> Div {
+        let shift = if d.top { -1. } else { 1. } * (1. - self.progress) * 11.;
+        let root = box_at(pos.0, pos.1 + shift, W as f32, H as f32)
+            .rounded(unit(23.))
             .overflow_hidden()
-            .rounded(px(21.))
-            .opacity(p)
-            .bg(rgba(0x111822fb))
+            .opacity(self.progress)
+            .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgba(0xbad6ff38));
-        let minutes = clock() / 60000;
-        for (i, h) in [8., 16., 11., 19.].iter().enumerate() {
-            a = a.child(bar(19. + i as f32 * 5., 25. - *h / 2., 3., *h, MINT));
+            .border_color(rgba(0xbad6ff32))
+            .child(brand());
+        if self.settings {
+            self.options(root, d, cx)
+        } else {
+            self.dashboard(root, d, cx)
         }
-        a = a
-            .child(text(
-                48.,
-                14.,
-                180.,
-                if s.model.is_empty() {
-                    "LitePulse"
-                } else {
-                    &s.model
-                },
-                16.,
-                INK,
-                true,
-                false,
-            ))
-            .child(text(
-                208.,
-                14.,
-                173.,
-                format!(
-                    "运行 {} 天 {:02} 时 {:02} 分",
-                    minutes / 1440,
-                    minutes / 60 % 24,
-                    minutes % 60
-                ),
-                12.,
-                FAINT,
-                false,
-                true,
-            ))
-            .child(bar(18., 48., 364., 1., GRID));
-        let secondary = [
-            s.cores.clone(),
-            format!("{:.1} / {:.1} GB", s.data.gb, s.data.total),
-            String::from("最忙引擎"),
-        ];
-        let names = [
-            s.cpu.clone(),
-            format!("{:.0} GB  {}", s.data.total.round(), s.ram),
-            s.data.gpu.clone(),
-        ];
-        for i in 0..3 {
-            let y = 58. + i as f32 * 51.;
-            let c = COLORS[i];
-            let local = ((p - 0.055 * i as f32) * 1.15).clamp(0., 1.);
-            let n = s.val[i];
-            let shown = if n < 0. || self.previous[i] < 0. {
-                n
-            } else {
-                self.previous[i] + (n - self.previous[i]) * interp
-            };
-            a = a.child(
-                box_at(18., y + 6. * (1. - local), 364., 44.)
-                    .opacity(local)
-                    .child(text(0., 8., 39., NAMES[i], 12., c, true, false))
-                    .child(text(43., 0., 169., &names[i], 13., INK, true, false))
-                    .child(text(
-                        43.,
-                        18.,
-                        172.,
-                        &secondary[i],
-                        11.5,
-                        FAINT,
-                        false,
-                        false,
-                    ))
-                    .child(box_at(218., 4., 80., 31.).child(graph(s.hist[i], c, local, interp)))
-                    .child(text(302., 8., 62., percent(shown), 19., c, true, true)),
-            );
-        }
-        a = a.child(bar(18., 216., 364., 1., GRID));
-        for (i, drive) in s.data.drives.iter().take(2).enumerate() {
-            let name = &drive.mount;
-            let all = drive.total as f32 / 1073741824.;
-            let free = drive.total.saturating_sub(drive.used) as f32 / 1073741824.;
-            let x = 18. + i as f32 * 192.;
-            a = a
-                .child(text(x, 225., 28., name, 13., INK, true, false))
-                .child(text(
-                    x + 23.,
-                    225.,
-                    148.,
-                    format!("剩余 {free:.0} / {all:.0} GB"),
-                    11.5,
-                    FAINT,
-                    false,
-                    true,
-                ))
-                .child(bar(x, 250., 171., 4., GRID))
-                .child(bar(
-                    x,
-                    250.,
-                    171. * (1. - free / all).clamp(0., 1.) * p,
-                    4.,
-                    if free / all < 0.1 { GOLD } else { BLUE },
-                ));
-        }
-        a = a
-            .child(text(18., 264., 36., "前台", 11.5, FAINT, false, false))
-            .child(text(
-                54.,
-                264.,
-                123.,
-                &self.tasks.front,
-                12.5,
-                INK,
-                true,
-                false,
-            ))
-            .child(text(
-                179.,
-                264.,
-                97.,
-                format!("↓ {}", rate(s.data.net[0])),
-                12.,
-                MINT,
-                true,
-                true,
-            ))
-            .child(text(
-                282.,
-                264.,
-                100.,
-                format!("↑ {}", rate(s.data.net[1])),
-                12.,
-                BLUE,
-                true,
-                true,
-            ))
-            .child(bar(18., 294., 364., 1., GRID))
-            .child(text(
-                18.,
-                303.,
-                140.,
-                format!("进程   {}", self.tasks.rows.len()),
-                12.,
-                FAINT,
-                true,
-                false,
-            ))
-            .child(text(148., 303., 56., "PID", 12., FAINT, false, true));
-        // Keep hit targets wide and animate only the text and sort arrow.
-        let slot = self.motion.v[SORT].clamp(0., 1.);
-        for i in 0..2 {
-            let mem = i == 1;
-            let weight = if mem { slot } else { 1. - slot };
-            let label = if mem { "内存" } else { "CPU" };
-            let c = blend(FAINT, if mem { BLUE } else { MINT }, weight);
-            let tab = box_at(218. + i as f32 * 86., 300., 78., 26.);
-            a = a.child(
-                tab.cursor_pointer()
-                    .child(text(0., 2., 68. - 14. * weight, label, 12., c, true, true))
-                    .child(text(55., 2., 13., "↓", 13., c, true, true).opacity(weight))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut d = this.desk.borrow_mut();
-                            d.mem = mem;
-                            d.save();
-                            this.tasks.order(mem);
-                            dirty();
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        for (i, row) in self.tasks.rows.iter().take(5).enumerate() {
-            let y = 333. + 26. * i as f32;
-            let cpu = if row.cpu < 0. {
-                "—".into()
-            } else {
-                format!("{:.1}%", row.cpu)
-            };
-            let ram = if row.mb == 0. {
-                "—".into()
-            } else if row.mb < 1024. {
-                format!("{:.0} MB", row.mb)
-            } else {
-                format!("{:.2} GB", row.mb / 1024.)
-            };
-            let light = if row.name == self.tasks.front {
-                MINT
-            } else {
-                INK
-            };
-            a = a
-                .child(text(18., y, 131., &row.name, 12.5, light, true, false))
-                .child(text(
-                    148.,
-                    y,
-                    56.,
-                    row.pid.to_string(),
-                    12.,
-                    FAINT,
-                    false,
-                    true,
-                ))
-                .child(text(
-                    214.,
-                    y,
-                    72.,
-                    cpu,
-                    12.5,
-                    blend(MINT, INK, slot),
-                    true,
-                    true,
-                ))
-                .child(text(
-                    294.,
-                    y,
-                    82.,
-                    ram,
-                    12.5,
-                    blend(INK, BLUE, slot),
-                    true,
-                    true,
-                ));
-        }
-        a
     }
 }
+
 impl Render for Widget {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.desk.borrow();
-        let mut root = div().relative().size_full().overflow_hidden().bg(rgba(0));
+        window.set_rem_size(px(16. * d.zoom));
         let (x, y) = if self.extended {
             (d.strip.0.min(d.pane.0), d.strip.1.min(d.pane.1))
         } else {
@@ -501,168 +311,43 @@ impl Render for Widget {
         };
         let pos = |a: i32, b: i32| ((a - x) as f32 / d.scale, (b - y) as f32 / d.scale);
         let strip = pos(d.strip.0, d.strip.1);
-        if self.extended {
-            let pp = pos(d.pane.0, d.pane.1);
-            root = root.child(if self.settings {
-                self.options(&d, pp)
-            } else {
-                self.details(&d, pp, cx)
-            })
+        let strip = self.strip(&d, strip.0, strip.1);
+        #[cfg(unix)]
+        let strip = strip_interactions(strip);
+        let mut root = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgba(0))
+            .child(strip);
+        #[cfg(unix)]
+        {
+            root = root.on_mouse_down(MouseButton::Right, |_, _, _| send(22));
         }
-        root.child(self.strip(&d, strip.0, strip.1))
+        if self.extended {
+            root = root.child(self.panel(&d, pos(d.pane.0, d.pane.1), cx));
+        }
+        root
     }
 }
 
-impl Widget {
-    fn options(&self, d: &Desk, pos: (f32, f32)) -> Div {
-        let p = self.progress;
-        let motion = &self.motion.v;
-        let mut a = box_at(
-            pos.0,
-            pos.1 + (1. - p) * if d.top { -14. } else { 14. },
-            W as f32,
-            H as f32,
-        )
-        .rounded(px(21.))
-        .opacity(p)
-        .bg(rgba(0x111822fc))
-        .border_1()
-        .border_color(rgba(0xbad6ff38))
-        .child(text(20., 16., 184., "悬浮窗设置", 16., INK, true, false))
-        .child(
-            box_at(306., 12., 74., 30.)
-                .cursor_pointer()
-                .rounded(px(11.))
-                .bg(rgb(0x213d3c))
-                .child(text(0., 4., 74., "完成", 13., MINT, true, false).justify_center())
-                .on_mouse_down(MouseButton::Left, |_, _, _| send(25)),
-        )
-        .child(
-            box_at(20., 56., 360., 40.)
-                .rounded(px(14.))
-                .bg(rgb(0x1c2634)),
-        )
-        .child(
-            box_at(24. + motion[MODE] * 117., 60., 118., 32.)
-                .rounded(px(11.))
-                .bg(rgb(0x284941)),
-        );
-        for (i, title) in ["超小", "精简", "完整"].into_iter().enumerate() {
-            let active = (1. - (motion[MODE] - i as f32).abs()).clamp(0., 1.);
-            a = a.child(
-                box_at(24. + i as f32 * 117., 60., 118., 32.)
-                    .cursor_pointer()
-                    .child(
-                        text(
-                            0.,
-                            5.,
-                            118.,
-                            title,
-                            13.,
-                            blend(FAINT, MINT, active),
-                            true,
-                            false,
-                        )
-                        .justify_center(),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| send(10 + i as i32)),
-            );
-        }
-        for (j, (id, label, tip)) in [
-            (5, "深色底板", ""),
-            (6, "显示 GPU", ""),
-            (7, "显示网速", "完整模式"),
-            (8, "悬停展开详情", ""),
-            (3, "鼠标穿透", "点击托盘图标解锁"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let on = motion[j];
-            let row = box_at(20., 106. + j as f32 * 40., 360., 40.)
-                .cursor_pointer()
-                .child(text(0., 9., 158., label, 13.5, INK, false, false))
-                .child(text(158., 9., 152., tip, 11.5, FAINT, false, true))
-                .child(bar(324., 10., 36., 20., blend(0x435065, MINT, on)))
-                .child(bar(
-                    327. + 16. * on,
-                    13.,
-                    14.,
-                    14.,
-                    blend(INK, 0x12362f, on),
-                ))
-                .on_mouse_down(MouseButton::Left, move |_, _, _| send(id));
-            a = a.child(row);
-        }
-        a = a
-            .child(bar(20., 314., 360., 1., GRID))
-            .child(text(
-                20.,
-                324.,
-                200.,
-                "内容不透明度",
-                12.5,
-                FAINT,
-                false,
-                false,
-            ))
-            .child(
-                box_at(20., 353., 360., 38.)
-                    .rounded(px(13.))
-                    .bg(rgb(0x1c2634)),
-            )
-            .child(
-                box_at(24. + 70. * motion[ALPHA_TAB], 357., 72., 30.)
-                    .rounded(px(10.))
-                    .bg(rgb(0x284941)),
-            );
-        for (i, n) in [50, 65, 82, 90, 100].into_iter().enumerate() {
-            let k = (1. - (motion[ALPHA_TAB] - i as f32).abs()).clamp(0., 1.);
-            a = a.child(
-                box_at(24. + i as f32 * 70., 357., 72., 30.)
-                    .cursor_pointer()
-                    .child(
-                        text(
-                            0.,
-                            4.,
-                            72.,
-                            format!("{n}%"),
-                            13.,
-                            blend(FAINT, MINT, k),
-                            true,
-                            false,
-                        )
-                        .justify_center(),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| send(n + 100)),
-            );
-        }
-        a = a.child(bar(20., 407., 360., 1., GRID));
-        for (i, (id, txt)) in [(2, "顶部居中"), (1, "隐藏小条"), (99, "退出 LitePulse")]
-            .into_iter()
-            .enumerate()
-        {
-            a = a.child(
-                box_at(20. + i as f32 * 123., 421., 114., 33.)
-                    .rounded(px(11.))
-                    .cursor_pointer()
-                    .bg(rgb(if id == 99 { 0x30252d } else { 0x212c3c }))
-                    .child(
-                        text(
-                            0.,
-                            5.,
-                            114.,
-                            txt,
-                            13.,
-                            if id == 99 { 0xffaa9e } else { INK },
-                            true,
-                            false,
-                        )
-                        .justify_center(),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| send(id)),
-            );
-        }
-        a
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_and_rate_units_cover_idle_and_missing_counters() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(capacity(Some(GB / 2), Some(8 * GB)), "0.50 / 8.00 GB");
+        assert_eq!(capacity(Some(120 * GB), Some(512 * GB)), "120 / 512 GB");
+        assert_eq!(capacity(Some(512 * GB), Some(2048 * GB)), "0.50 / 2.00 TB");
+        assert_eq!(capacity(Some(128 << 20), None), "128 MB");
+        assert_eq!(capacity(None, Some(8 * GB)), "—");
+        assert_eq!(frequency(3289.7), "3.29 GHz");
+        assert_eq!(rate(None), "—");
+        assert_eq!(rate(Some(0.)), "0 KB/s");
+        assert_eq!(rate(Some(256.)), "256 B/s");
+        assert_eq!(rate(Some(1572864.)), "1.5 MB/s");
+        assert_eq!(rate(Some(GB as f64)), "1.0 GB/s");
     }
 }

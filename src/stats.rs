@@ -3,7 +3,15 @@
 mod windows;
 #[cfg(windows)]
 use self::windows as platform;
-#[cfg(windows)]
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use self::unix as platform;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(windows, target_os = "linux"))]
 mod nvidia;
 
 use platform::Sampler;
@@ -115,6 +123,8 @@ pub struct Tasks {
     prev: HashMap<u32, (u64, u64)>,
     #[cfg(windows)]
     old: u64,
+    #[cfg(unix)]
+    processes: Option<Worker<(), Vec<Row>>>,
     pub front: String,
 }
 impl Tasks {

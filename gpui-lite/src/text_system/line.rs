@@ -185,6 +185,45 @@ impl WrappedLine {
     }
 }
 
+// Fallback fonts can have different baselines even at the same nominal size.
+// Measure a whole run so digits, punctuation and units keep a shared baseline.
+fn centered_baseline(
+    run: &crate::ShapedRun,
+    font_size: Pixels,
+    line_left: Pixels,
+    center_y: Pixels,
+    window: &Window,
+) -> Option<Pixels> {
+    let scale = window.scale_factor();
+    let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+    for glyph in &run.glyphs {
+        let x = (line_left + glyph.position.x).0 * scale;
+        let variant = (x.fract() * crate::SUBPIXEL_VARIANTS_X as f32).floor() as u8;
+        let params = crate::RenderGlyphParams {
+            font_id: run.font_id,
+            glyph_id: glyph.id,
+            font_size,
+            scale_factor: scale,
+            subpixel_variant: point(if glyph.is_emoji { 0 } else { variant }, 0),
+            is_emoji: glyph.is_emoji,
+        };
+        if let Ok(bounds) = window.text_system().raster_bounds(&params)
+            && bounds.size.height.0 > 0
+            && bounds.size.width.0 > 0
+        {
+            top = top.min(bounds.origin.y.0);
+            bottom = bottom.max(bounds.origin.y.0 + bounds.size.height.0);
+        }
+    }
+    if top >= bottom {
+        return None;
+    }
+    let baseline = (center_y.0 * scale - (top + bottom) as f32 * 0.5).round();
+    // paint_glyph floors device pixels. Keep fractional DPI conversions on
+    // the intended side of that boundary without changing the subpixel bin.
+    Some(px((baseline + 0.001) / scale))
+}
+
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -227,8 +266,21 @@ fn paint_line(
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
+        let line_left = glyph_origin.x;
+        let optical_center = wrap_boundaries.is_empty() && window.text_style().optical_center;
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            let run_baseline = if optical_center {
+                centered_baseline(
+                    run,
+                    layout.font_size,
+                    line_left,
+                    origin.y + line_height.half(),
+                    window,
+                )
+            } else {
+                None
+            };
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
@@ -369,16 +421,15 @@ fn paint_line(
 
                 let content_mask = window.content_mask();
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
+                    let mut position = glyph_origin + baseline_offset;
+                    if let Some(y) = run_baseline {
+                        position.y = y;
+                    }
                     if glyph.is_emoji {
-                        window.paint_emoji(
-                            glyph_origin + baseline_offset,
-                            run.font_id,
-                            glyph.id,
-                            layout.font_size,
-                        )?;
+                        window.paint_emoji(position, run.font_id, glyph.id, layout.font_size)?;
                     } else {
                         window.paint_glyph(
-                            glyph_origin + baseline_offset,
+                            position,
                             run.font_id,
                             glyph.id,
                             layout.font_size,

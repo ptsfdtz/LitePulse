@@ -394,6 +394,10 @@ pub struct TextStyle {
     /// How the text should be aligned within the element
     pub text_align: TextAlign,
 
+    /// Center each font's visible glyphs vertically within an unwrapped label.
+    /// Leave this disabled for paragraphs that need a shared baseline.
+    pub optical_center: bool,
+
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
 }
@@ -416,6 +420,7 @@ impl Default for TextStyle {
             white_space: WhiteSpace::Normal,
             text_overflow: None,
             text_align: TextAlign::default(),
+            optical_center: false,
             line_clamp: None,
         }
     }

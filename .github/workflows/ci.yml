@@ -1,0 +1,67 @@
+name: Windows CI and Release
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*', '[0-9]*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo +stable test --release --locked
+      - name: Build Windows x64
+        run: cargo +stable build --release --locked
+      - name: Prepare executable and checksum
+        run: |
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/litepulse.exe dist/LitePulse.exe
+          Set-Location dist
+          $hash = (Get-FileHash LitePulse.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LitePulse.exe" | Set-Content LitePulse.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LitePulse-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LitePulse-windows-x64
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a version tag such as v2.0.0 or v2.1.0-rc.1"
+            exit 1
+          fi
+          sha256sum --check LitePulse.exe.sha256
+          flags=(--latest)
+          if [[ "$TAG" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" LitePulse.exe LitePulse.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "LitePulse $TAG" "${flags[@]}"

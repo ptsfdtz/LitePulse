@@ -1,53 +1,97 @@
-name: Windows CI and Release
+name: release
 
 on:
   push:
-    branches: [master]
-    tags: ['v*', '[0-9]*']
-  pull_request:
-    branches: [master]
-  workflow_dispatch:
+    tags:
+      - 'v?[0-9]+.[0-9]+.[0-9]+'
+      - 'v?[0-9]+.[0-9]+.[0-9]+-[-0-9A-Za-z.]+'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: windows-2022
+    name: Test and build ${{ matrix.platform }}
+    if: github.event.created
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-26
+          - platform: macos-x64
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install GPUI dependencies for X11 and Wayland
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Locate Apple SDK headers for bindgen
+        if: runner.os == 'macOS'
+        run: |
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-isysroot$sdk" >> "$GITHUB_ENV"
       - name: Set up Rust
-        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
       - name: Test
-        run: cargo +stable test --release --locked
-      - name: Build Windows x64
+        run: cargo +stable test --locked
+      - name: Sample local CPU and memory without opening a window
+        if: runner.os != 'Windows'
+        run: cargo +stable test --locked stats::tests::live_sample -- --ignored
+      - name: Build release
         run: cargo +stable build --release --locked
       - name: Prepare executable and checksum
+        if: runner.os == 'Windows'
         run: |
           New-Item -ItemType Directory dist
           Copy-Item target/release/litepulse.exe dist/LitePulse.exe
           Set-Location dist
           $hash = (Get-FileHash LitePulse.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  LitePulse.exe" | Set-Content LitePulse.exe.sha256 -Encoding ascii
+      - name: Preserve Unix executable permissions in archive and generate checksum
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ARCHIVE: LitePulse-${{ matrix.platform }}.tar.gz
+        run: |
+          test -x target/release/litepulse
+          mkdir dist
+          tar -czf "dist/$ARCHIVE" -C target/release litepulse
+          cd dist
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: LitePulse-windows-x64
+          name: LitePulse-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
 
   release:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: LitePulse-windows-x64
+          pattern: LitePulse-*
+          merge-multiple: true
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,11 +101,13 @@ jobs:
             echo "::error::Expected a version tag such as v2.0.0 or v2.1.0-rc.1"
             exit 1
           fi
-          sha256sum --check LitePulse.exe.sha256
+          for asset in LitePulse.exe LitePulse-{linux-x64,macos-arm64,macos-x64}.tar.gz; do
+            sha256sum --check "$asset.sha256"
+          done
           flags=(--latest)
           if [[ "$TAG" == *-* ]]; then
             flags=(--prerelease --latest=false)
           fi
-          gh release create "$TAG" LitePulse.exe LitePulse.exe.sha256 \
+          gh release create "$TAG" LitePulse.exe LitePulse-*.tar.gz *.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "LitePulse $TAG" "${flags[@]}"

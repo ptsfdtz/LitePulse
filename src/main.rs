@@ -306,10 +306,10 @@ impl Widget {
             resize = Some(false);
             redraw = true
         }
-        if now - self.sample >= 990 {
-            self.previous = self.stats.val;
+        let previous = self.stats.val;
+        if self.stats.poll(self.extended, false) {
+            self.previous = previous;
             self.sample = now;
-            self.stats.read(self.extended || (!d.mini && d.net));
             self.animate_sample = (self.extended && !self.settings)
                 || !d.mini
                 || (!d.tiny

@@ -1,0 +1,713 @@
+//! Optional local WMI providers. COM objects stay on the sampling thread.
+pub(super) use super::Readings;
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::System::{
+        Com::*,
+        Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE},
+        Variant::{VARIANT, VT_I2, VT_I4, VT_R4, VT_R8, VT_UI2, VT_UI4},
+        Wmi::*,
+    },
+    core::{BSTR, PCWSTR, w},
+};
+
+pub(super) struct Sensors {
+    initialized: bool,
+    providers: Vec<Provider>,
+    retry: Instant,
+}
+
+impl Sensors {
+    pub(super) fn new() -> Self {
+        Self {
+            initialized: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+            providers: Vec::new(),
+            retry: Instant::now(),
+        }
+    }
+
+    pub(super) fn sample(&mut self, gpu_name: &str) -> Readings {
+        if !self.initialized {
+            return Readings::default();
+        }
+        let mut values = Readings::default();
+        if Instant::now() >= self.retry {
+            // Refresh hardware identities when external monitors restart.
+            self.providers = [
+                (r"ROOT\LibreHardwareMonitor", None),
+                (r"ROOT\OpenHardwareMonitor", None),
+                (r"ROOT\Hardware", Some("NumericSensor")),
+                (r"ROOT\dcim\sysman", Some("DCIM_NumericSensor")),
+            ]
+            .into_iter()
+            .filter_map(|(ns, class)| Provider::connect(ns, class))
+            .collect();
+            self.retry = Instant::now() + Duration::from_secs(30);
+        }
+        self.providers.retain(|p| {
+            if let Some(sample) = p.sample(gpu_name) {
+                values.supplement(sample);
+                true
+            } else {
+                false
+            }
+        });
+        values
+    }
+}
+
+impl Drop for Sensors {
+    fn drop(&mut self) {
+        self.providers.clear();
+        if self.initialized {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn property(row: &IWbemClassObject, name: PCWSTR) -> Option<VARIANT> {
+    let mut value = VARIANT::default();
+    unsafe { row.Get(name, 0, &mut value, None, None) }.ok()?;
+    Some(value)
+}
+
+fn string(row: &IWbemClassObject, name: PCWSTR) -> Option<String> {
+    BSTR::try_from(&property(row, name)?)
+        .ok()
+        .map(|s| s.to_string())
+}
+
+fn query(
+    service: &IWbemServices,
+    sql: &str,
+    mut visit: impl FnMut(&IWbemClassObject),
+) -> Option<()> {
+    let results = unsafe {
+        service.ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from(sql),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+    }
+    .ok()?;
+    loop {
+        let mut rows = [const { None }; 16];
+        let mut count = 0;
+        let status = unsafe { results.Next(500, &mut rows, &mut count) };
+        if status.is_err() || status.0 == WBEM_S_TIMEDOUT.0 {
+            return None;
+        }
+        for row in rows.iter().flatten() {
+            visit(row);
+        }
+        if status.0 == WBEM_S_FALSE.0 || count == 0 {
+            return Some(());
+        }
+    }
+}
+
+struct Provider {
+    service: IWbemServices,
+    gpus: Vec<(String, String)>,
+    numeric: Option<&'static str>,
+}
+
+fn connect_service(namespace: &str) -> Option<IWbemServices> {
+    let empty = BSTR::new();
+    let service = unsafe {
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let service = locator
+            .ConnectServer(
+                &BSTR::from(namespace),
+                &empty,
+                &empty,
+                &empty,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+                &empty,
+                None,
+            )
+            .ok()?;
+        CoSetProxyBlanket(
+            &service,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .ok()?;
+        service
+    };
+    Some(service)
+}
+
+impl Provider {
+    fn connect(namespace: &str, numeric: Option<&'static str>) -> Option<Self> {
+        let service = connect_service(namespace)?;
+        let mut gpus = Vec::new();
+        if numeric.is_some() {
+            return Some(Self {
+                service,
+                gpus,
+                numeric,
+            });
+        }
+        query(
+            &service,
+            "SELECT Identifier, Name, HardwareType FROM Hardware",
+            |row| {
+                if let Some(kind) = string(row, w!("HardwareType"))
+                    && kind.to_ascii_lowercase().starts_with("gpu")
+                    && let Some(id) = string(row, w!("Identifier"))
+                    && let Some(name) = string(row, w!("Name"))
+                {
+                    gpus.push((id, model_key(&name)));
+                }
+            },
+        )?;
+        Some(Self {
+            service,
+            gpus,
+            numeric,
+        })
+    }
+
+    fn sample(&self, gpu_name: &str) -> Option<Readings> {
+        if let Some(class) = self.numeric {
+            let mut scan = Scan::default();
+            let mut found = false;
+            let sql = format!(
+                "SELECT Name, ElementName, CurrentReading, BaseUnits, UnitModifier FROM {class}"
+            );
+            query(&self.service, &sql, |row| {
+                let number = |name| {
+                    let v = property(row, name)?;
+                    if !matches!(v.vt(), VT_I2 | VT_UI2 | VT_I4 | VT_UI4) {
+                        return None;
+                    }
+                    i32::try_from(&v).ok()
+                };
+                let (Some(raw), Some(unit), Some(scale)) = (
+                    number(w!("CurrentReading")),
+                    number(w!("BaseUnits")),
+                    number(w!("UnitModifier")),
+                ) else {
+                    return;
+                };
+                let Some((kind, value)) = cim_reading(unit, scale, raw) else {
+                    return;
+                };
+                for name in [w!("Name"), w!("ElementName")] {
+                    if let Some(name) = string(row, name) {
+                        found = true;
+                        scan.record(Source::Board, kind, &name.to_ascii_lowercase(), value);
+                    }
+                }
+            })?;
+            return found.then(|| scan.finish());
+        }
+        let gpu = matching_gpu(&self.gpus, gpu_name);
+        let mut scan = Scan::for_gpu(gpu_name, &self.gpus);
+        let mut found = false;
+        query(
+            &self.service,
+            "SELECT Parent, Name, SensorType, Value FROM Sensor \
+             WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'",
+            |row| {
+                let (Some(parent), Some(name), Some(kind), Some(value)) = (
+                    string(row, w!("Parent")),
+                    string(row, w!("Name")),
+                    string(row, w!("SensorType")),
+                    property(row, w!("Value")),
+                ) else {
+                    return;
+                };
+                if matches!(value.vt(), VT_R4 | VT_R8)
+                    && let Ok(value) = f64::try_from(&value)
+                {
+                    found = true;
+                    scan.add(
+                        &parent,
+                        gpu,
+                        &kind,
+                        &name.to_ascii_lowercase(),
+                        value as f32,
+                    );
+                }
+            },
+        )?;
+        // A namespace may remain registered after its monitor has closed.
+        found.then(|| scan.finish())
+    }
+}
+
+// CIM_NumericSensor uses a decimal exponent and DMTF BaseUnits. Never infer
+// current RPM from a requested speed or the SMBIOS nominal speed.
+fn cim_reading(unit: i32, exponent: i32, raw: i32) -> Option<(&'static str, f32)> {
+    if !(-9..=9).contains(&exponent) || matches!(raw, -1 | 65535 | i32::MIN | i32::MAX) {
+        return None;
+    }
+    let value = raw as f32 * 10f32.powi(exponent);
+    match unit {
+        2 => Some(("Temperature", value)),
+        3 => Some(("Temperature", (value - 32.) / 1.8)),
+        4 => Some(("Temperature", value - 273.15)),
+        19 => Some(("Fan", value)),
+        _ => None,
+    }
+}
+
+pub(super) fn model_key(name: &str) -> String {
+    let key: String = name
+        .to_ascii_lowercase()
+        .replace("(r)", "")
+        .replace("(tm)", "")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    // Some providers omit the vendor prefix. Keep all model qualifiers,
+    // including Ti, XT, Laptop and memory variants.
+    for (vendor, product) in [
+        ("nvidia", "geforce"),
+        ("amd", "radeon"),
+        ("ati", "radeon"),
+        ("intel", "arc"),
+        ("intel", "uhdgraphics"),
+        ("intel", "hdgraphics"),
+        ("intel", "iris"),
+    ] {
+        if let Some(model) = key.strip_prefix(vendor)
+            && model.starts_with(product)
+        {
+            return model.to_owned();
+        }
+    }
+    key
+}
+
+fn matching_gpu<'a>(gpus: &'a [(String, String)], gpu_name: &str) -> Option<&'a str> {
+    let key = model_key(gpu_name);
+    let mut matches = gpus
+        .iter()
+        .filter(|(_, name)| !key.is_empty() && name == &key);
+    let first = matches.next()?;
+    // The WMI provider does not expose DXGI LUIDs for identical GPUs.
+    matches.next().is_none().then_some(first.0.as_str())
+}
+
+// Intel Arc can also be a discrete card. Only trust an explicit integrated
+// device identity in that case, never just the vendor or "Arc" prefix.
+pub(super) fn known_igpu(key: &str) -> bool {
+    [
+        "uhdgraphics",
+        "hdgraphics",
+        "irisxegraphics",
+        "irisplusgraphics",
+        "irisprographics",
+        "irisgraphics",
+        "intelintegratedgraphics",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+}
+
+// Normalise board labels such as CPU_FAN2, CPU Fan #2 and CPU-FAN 2 without
+// dropping qualifiers like "Pump", "Distance to TjMax" or "VRM".
+fn numbered(label: &str, names: &[&str]) -> bool {
+    let compact = label.replace([' ', '_', '-', '#'], "");
+    names.contains(&compact.trim_end_matches(|c: char| c.is_ascii_digit()))
+}
+
+const CPU_FANS: &[&str] = &[
+    "cpu",
+    "cpufan",
+    "cpufanspeed",
+    "cpuopt",
+    "cpuoptfan",
+    "cpuoptionalfan",
+];
+const CASE_FANS: &[&str] = &[
+    "system",
+    "systemfan",
+    "sysfan",
+    "chassis",
+    "chassisfan",
+    "chafan",
+    "casefan",
+];
+const GPU_FANS: &[&str] = &["gpu", "gpufan", "gpufanspeed", "fan"];
+
+fn core_temperature(label: &str) -> bool {
+    let label = label.strip_prefix("cpu ").unwrap_or(label);
+    matches!(label, "core max" | "ia cores" | "cores" | "ccds max (tdie)")
+        || label
+            .strip_prefix("ccd")
+            .and_then(|s| s.strip_suffix(" (tdie)"))
+            .is_some_and(|s| s.parse::<u16>().is_ok())
+        || numbered(label, &["core", "pcore", "ecore", "lpecore"])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    IntelCpu,
+    Cpu,
+    Board,
+    Gpu,
+}
+
+#[derive(Default)]
+pub(super) struct Scan {
+    values: Readings,
+    hottest_core: Option<f32>,
+    average: Option<f32>,
+    board_package: Option<f32>,
+    board_cpu: Option<f32>,
+    system_fallback: Option<f32>,
+    intel_gt: bool,
+    gt_temp: Option<f32>,
+    gt_power: Option<f32>,
+}
+
+impl Scan {
+    pub(super) fn new(intel_gt: bool) -> Self {
+        Self {
+            intel_gt,
+            ..Self::default()
+        }
+    }
+
+    fn for_gpu(name: &str, gpus: &[(String, String)]) -> Self {
+        let selected = matching_gpu(gpus, name);
+        let integrated = |id: &str| id.starts_with("/gpu-intel-integrated/");
+        // Older OHM builds report GT only under /intelcpu and have no
+        // separate GPU node. Reject conflicting or duplicate iGPU nodes.
+        let intel_gt = match selected {
+            Some(id) => integrated(id),
+            None => {
+                known_igpu(&model_key(name))
+                    && !gpus
+                        .iter()
+                        .any(|(id, key)| integrated(id) || known_igpu(key))
+            }
+        };
+        Self::new(intel_gt)
+    }
+
+    fn add(&mut self, parent: &str, gpu: Option<&str>, kind: &str, name: &str, value: f32) {
+        let source = match parent.split('/').nth(1) {
+            Some("intelcpu") if parent == "/intelcpu/0" => Source::IntelCpu,
+            Some("intelcpu" | "amdcpu" | "genericcpu") => Source::Cpu,
+            Some("lpc" | "motherboard" | "mainboard" | "ec" | "embeddedcontroller") => {
+                Source::Board
+            }
+            _ if gpu == Some(parent) => Source::Gpu,
+            _ => return,
+        };
+        self.record(source, kind, name, value);
+    }
+
+    // LHM/OHM WMI types already mean °C, W and RPM. HWiNFO verifies and
+    // converts units before handing off to this same label classifier.
+    pub(super) fn record(&mut self, source: Source, kind: &str, name: &str, value: f32) {
+        if !value.is_finite() || value < 0. {
+            return;
+        }
+        let cpu = matches!(source, Source::IntelCpu | Source::Cpu);
+        let board = source == Source::Board;
+        let gpu = source == Source::Gpu;
+        let gt = self.intel_gt && source == Source::IntelCpu;
+        let target = match (kind, name.trim()) {
+            ("Temperature", _) if value == 0. || value > 150. => return,
+            (
+                "Temperature",
+                "cpu package"
+                | "cpu package temperature"
+                | "package"
+                | "core (tdie)"
+                | "core (tctl/tdie)"
+                | "cpu (tdie)"
+                | "cpu (tctl/tdie)"
+                | "cpu die (average)",
+            ) if cpu => &mut self.values.cpu_temp,
+            ("Temperature", label) if cpu && core_temperature(label) => &mut self.hottest_core,
+            (
+                "Temperature",
+                "core temperatures" | "core average" | "cpu core average" | "ccds average (tdie)",
+            ) if cpu => &mut self.average,
+            (
+                "Temperature",
+                "cpu package" | "cpu (peci)" | "cpu peci" | "cpu package (peci)" | "peci 0"
+                | "peci 0 calibrated",
+            ) if board => &mut self.board_package,
+            (
+                "Temperature",
+                "cpu" | "cpu core" | "cpu cores" | "cpu temperature" | "cputin" | "cpu calibrated",
+            ) if board => &mut self.board_cpu,
+            ("Temperature", label)
+                if board
+                    && numbered(
+                        label
+                            .trim_end_matches(" temp")
+                            .trim_end_matches(" temperature"),
+                        &["cpu", "processor"],
+                    ) =>
+            {
+                &mut self.board_cpu
+            }
+            ("Temperature", "motherboard" | "mainboard" | "motherboard temperature") if board => {
+                &mut self.values.system_temp
+            }
+            ("Temperature", label)
+                if board
+                    && numbered(
+                        label,
+                        &[
+                            "system",
+                            "systemtemperature",
+                            "systemtemp",
+                            "boardtemp",
+                            "systin",
+                        ],
+                    ) =>
+            {
+                &mut self.system_fallback
+            }
+            (
+                "Temperature",
+                "cpu gt cores"
+                | "gt cores"
+                | "cpu gt cores (graphics)"
+                | "gt cores (graphics)"
+                | "cpu graphics"
+                | "igpu temperature",
+            ) if gt => &mut self.gt_temp,
+            ("Power", _) if value > 5000. => return,
+            (
+                "Power",
+                "cpu package"
+                | "package"
+                | "cpu package power"
+                | "package power"
+                | "cpu package power (smu)",
+            ) if cpu => &mut self.values.cpu_power,
+            (
+                "Power",
+                "cpu graphics"
+                | "cpu graphics power"
+                | "gt cores power"
+                | "cpu gt cores power"
+                | "gt cores power (graphics)",
+            ) if gt => &mut self.gt_power,
+            ("Fan", _) if value >= 65535. => return,
+            ("Fan", label) if (board || cpu) && numbered(label, CPU_FANS) => {
+                &mut self.values.cpu_fan
+            }
+            ("Fan", label) if board && numbered(label, CASE_FANS) => &mut self.values.system_fan,
+            ("Temperature", "gpu core" | "gpu temperature" | "gpu core temperature") if gpu => {
+                &mut self.values.gpu_temp
+            }
+            (
+                "Power",
+                "gpu package"
+                | "gpu power"
+                | "gpu total"
+                | "gpu total board power"
+                | "total graphics power",
+            ) if gpu => &mut self.values.gpu_power,
+            ("Fan", label) if gpu && numbered(label, GPU_FANS) => &mut self.values.gpu_fan,
+            _ => return,
+        };
+        *target = Some(target.unwrap_or(value).max(value));
+    }
+
+    pub(super) fn finish(mut self) -> Readings {
+        self.values.cpu_temp = self
+            .values
+            .cpu_temp
+            .or(self.hottest_core)
+            .or(self.average)
+            .or(self.board_package)
+            .or(self.board_cpu);
+        self.values.system_temp = self.values.system_temp.or(self.system_fallback);
+        self.values.gpu_temp = self.values.gpu_temp.or(self.gt_temp);
+        self.values.gpu_power = self.values.gpu_power.or(self.gt_power);
+        self.values
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_sensors_require_units_and_match_component_names() {
+        assert_eq!(cim_reading(2, -1, 425), Some(("Temperature", 42.5)));
+        assert_eq!(cim_reading(3, 0, 122), Some(("Temperature", 50.)));
+        assert_eq!(cim_reading(19, 0, 0), Some(("Fan", 0.)));
+        assert_eq!(cim_reading(19, 0, 65535), None);
+        assert_eq!(cim_reading(0, 0, 65), None);
+        let mut scan = Scan::default();
+        scan.record(Source::Board, "Temperature", "cpu1 temp", 64.);
+        scan.record(Source::Board, "Temperature", "cpu vrm temp", 77.);
+        assert_eq!(scan.finish().cpu_temp, Some(64.));
+    }
+
+    #[test]
+    #[ignore = "requires the local Windows Management Instrumentation service"]
+    fn local_wmi_query() {
+        let sensors = Sensors::new();
+        assert!(sensors.initialized);
+        let service = connect_service(r"ROOT\CIMV2").unwrap();
+        let mut found = false;
+        query(&service, "SELECT Name FROM Win32_Processor", |row| {
+            found |= string(row, w!("Name")).is_some_and(|name| !name.is_empty());
+        })
+        .unwrap();
+        assert!(found);
+    }
+
+    #[test]
+    fn package_precedes_cores_and_does_not_include_distance_to_tjmax() {
+        let mut scan = Scan::default();
+        let cpu = "/intelcpu/0";
+        scan.add(cpu, None, "Temperature", "p-core #1", 75.);
+        scan.add(cpu, None, "Temperature", "core #2 distance to tjmax", 90.);
+        assert_eq!(scan.hottest_core, Some(75.));
+        scan.add(cpu, None, "Temperature", "cpu package", 67.);
+        scan.add(cpu, None, "Power", "cpu package", 42.);
+        scan.add(cpu, None, "Power", "cpu platform", 80.);
+        scan.add("/lpc/0", None, "Control", "cpu fan", 70.);
+        assert_eq!(scan.values.cpu_fan, None);
+        scan.add("/lpc/0", None, "Fan", "cpu fan", 1260.);
+        let values = scan.finish();
+        assert_eq!(values.cpu_temp, Some(67.));
+        assert_eq!(values.cpu_power, Some(42.));
+        assert_eq!(values.cpu_fan, Some(1260.));
+    }
+
+    #[test]
+    fn amd_package_and_die_sensor_labels() {
+        let mut scan = Scan::default();
+        let cpu = "/amdcpu/0";
+        scan.add(cpu, None, "Temperature", "core (tctl/tdie)", 62.);
+        scan.add(cpu, None, "Power", "package", 39.5);
+        scan.add(cpu, None, "Power", "package", f32::NAN);
+        scan.add("/lpc/0", None, "Fan", "cpu fan", 65535.);
+        let values = scan.finish();
+        assert_eq!(values.cpu_temp, Some(62.));
+        assert_eq!(values.cpu_power, Some(39.5));
+        assert_eq!(values.cpu_fan, None);
+    }
+
+    #[test]
+    fn amd_ccds_are_a_fallback_for_missing_die_temperature() {
+        let mut scan = Scan::default();
+        for (label, temp) in [
+            ("ccd1 (tdie)", 58.),
+            ("ccd2 (tdie)", 64.),
+            ("core (tctl)", 87.),
+        ] {
+            scan.add("/amdcpu/0", None, "Temperature", label, temp);
+        }
+        assert_eq!(scan.finish().cpu_temp, Some(64.));
+    }
+
+    #[test]
+    fn board_cpu_is_a_fallback_and_chassis_channels_stay_separate() {
+        let mut scan = Scan::default();
+        let board = "/lpc/nct6798d/0";
+        for (label, rpm) in [
+            ("cpu fan #2", 1300.),
+            ("cpu optional fan", 1600.),
+            ("cpu pump fan", 2600.),
+            ("system fan #4", 790.),
+            ("cha_fan2", 980.),
+            ("chassis fan #2 / pump", 3500.),
+            ("fan #1", 4100.),
+        ] {
+            scan.add(board, None, "Fan", label, rpm);
+        }
+        scan.add(board, None, "Temperature", "system #1", 32.);
+        scan.add(board, None, "Temperature", "cpu package", 56.);
+        scan.add("/intelcpu/0", None, "Temperature", "cpu core #1", 47.);
+        scan.add("/gpu-amd/0", None, "Fan", "cpu fan", 4700.);
+        scan.add("/hdd/0", None, "Temperature", "system", 62.);
+        let v = scan.finish();
+        assert_eq!((v.cpu_temp, v.system_temp), (Some(47.), Some(32.)));
+        assert_eq!((v.cpu_fan, v.system_fan), (Some(1600.), Some(980.)));
+    }
+
+    #[test]
+    fn intel_graphics_fallback_never_targets_a_discrete_gpu() {
+        let cpu = "/intelcpu/0";
+        let mut scan = Scan::for_gpu("Intel(R) Iris(R) Xe Graphics", &[]);
+        scan.add(cpu, None, "Temperature", "gt cores", 52.);
+        scan.add(cpu, None, "Power", "cpu graphics", 4.5);
+        let v = scan.finish();
+        assert_eq!((v.gpu_temp, v.gpu_power), (Some(52.), Some(4.5)));
+        for name in ["Intel Arc A770", "AMD Radeon RX 6800", ""] {
+            let mut scan = Scan::for_gpu(name, &[]);
+            scan.add(cpu, None, "Temperature", "gt cores", 52.);
+            scan.add(cpu, None, "Power", "cpu graphics", 4.5);
+            let v = scan.finish();
+            assert_eq!((v.gpu_temp, v.gpu_power), (None, None));
+        }
+    }
+
+    #[test]
+    fn integrated_arc_requires_identity_and_precedes_gt_estimates() {
+        let model = "Intel(R) Arc(TM) Graphics";
+        let intel = "/gpu-intel-integrated/0";
+        let gpus = vec![(intel.to_owned(), model_key(model))];
+        let mut scan = Scan::for_gpu(model, &gpus);
+        let gpu = matching_gpu(&gpus, model);
+        scan.add("/intelcpu/0", gpu, "Temperature", "cpu gt cores", 59.);
+        scan.add("/intelcpu/0", gpu, "Power", "cpu graphics", 9.);
+        scan.add(intel, gpu, "Temperature", "gpu core", 53.);
+        let v = scan.finish();
+        assert_eq!((v.gpu_temp, v.gpu_power), (Some(53.), Some(9.)));
+    }
+
+    #[test]
+    fn model_aliases_preserve_distinct_variants() {
+        assert_eq!(model_key("AMD Radeon RX 6800"), model_key("Radeon RX 6800"));
+        assert_eq!(model_key("Intel(R) Arc(TM) A770"), model_key("Arc A770"));
+        assert_eq!(
+            model_key("NVIDIA GeForce RTX 3070"),
+            model_key("GeForce RTX 3070")
+        );
+        assert_ne!(
+            model_key("NVIDIA GeForce RTX 3070 Ti"),
+            model_key("GeForce RTX 3070")
+        );
+    }
+
+    #[test]
+    fn gpu_requires_a_unique_model_match_and_keeps_stopped_fans() {
+        let intel = "/gpu-intel-integrated/0";
+        let amd = "/gpu-amd/0";
+        let mut gpus = vec![
+            (intel.into(), model_key("Intel(R) UHD Graphics")),
+            (amd.into(), model_key("AMD Radeon RX 6800")),
+        ];
+        let selected = matching_gpu(&gpus, "Intel UHD Graphics");
+        assert_eq!(selected, Some(intel));
+        let mut scan = Scan::default();
+        scan.add(amd, selected, "Temperature", "gpu core", 88.);
+        scan.add(intel, selected, "Temperature", "gpu hot spot", 64.);
+        scan.add(intel, selected, "Temperature", "gpu core", 46.);
+        scan.add(intel, selected, "Power", "gpu power", 6.5);
+        scan.add(intel, selected, "Power", "gpu power", f32::INFINITY);
+        scan.add(intel, selected, "Fan", "gpu fan", 0.);
+        let values = scan.finish();
+        assert_eq!(values.gpu_temp, Some(46.));
+        assert_eq!(values.gpu_power, Some(6.5));
+        assert_eq!(values.gpu_fan, Some(0.));
+        gpus.push(("/gpu-amd/1".into(), model_key("AMD Radeon RX 6800")));
+        assert_eq!(matching_gpu(&gpus, "AMD Radeon RX 6800"), None);
+    }
+}

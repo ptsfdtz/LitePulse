@@ -1,0 +1,430 @@
+//! Windows performance counters, processes and firmware.
+#![allow(unsafe_op_in_unsafe_fn)]
+use super::{
+    ByteRates, Machine, Readings, Row, Sample, Tasks, Worker, board_name, core_label, cpu_label,
+};
+use crate::wide;
+use std::{collections::HashMap, mem::*, ptr::null_mut, time::Instant};
+#[path = "adl.rs"]
+mod adl;
+#[path = "coretemp.rs"]
+mod coretemp;
+#[path = "frames.rs"]
+mod frames;
+#[path = "gpu.rs"]
+mod gpu;
+#[path = "hwinfo.rs"]
+mod hwinfo;
+#[path = "igcl.rs"]
+mod igcl;
+#[path = "pdh.rs"]
+mod pdh;
+#[path = "performance.rs"]
+mod performance;
+#[path = "sensors.rs"]
+mod sensors;
+#[path = "storage.rs"]
+mod storage;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::{DEVMODEW, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+    NetworkManagement::IpHelper::*,
+    Storage::FileSystem::*,
+    System::{Diagnostics::ToolHelp::*, ProcessStatus::*, SystemInformation::*, Threading::*},
+    UI::WindowsAndMessaging::*,
+};
+fn string(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+}
+fn ft(t: FILETIME) -> u64 {
+    ((t.dwHighDateTime as u64) << 32) + t.dwLowDateTime as u64
+}
+fn system() -> (u64, u64) {
+    unsafe {
+        let mut i = zeroed();
+        let mut k = zeroed();
+        let mut u = zeroed();
+        GetSystemTimes(&mut i, &mut k, &mut u);
+        (ft(i), ft(k) + ft(u))
+    }
+}
+impl Tasks {
+    pub fn refresh(&mut self, mem: bool) {
+        unsafe {
+            let mut fg = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut fg);
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return;
+            }
+            // Process kernel/user times are in 100 ns ticks, across all groups.
+            let now = if GetActiveProcessorGroupCount() > 1 {
+                GetTickCount64() * 10_000 * u64::from(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS))
+            } else {
+                system().1
+            };
+            let delta = now.saturating_sub(self.old).max(1);
+            self.old = now;
+            self.rows.clear();
+            self.front = "桌面".into();
+            let mut e: PROCESSENTRY32W = zeroed();
+            e.dwSize = size_of_val(&e) as _;
+            let mut ok = Process32FirstW(snap, &mut e);
+            let mut map = HashMap::with_capacity(self.prev.len());
+            while ok != 0 {
+                let id = e.th32ProcessID;
+                let name = string(&e.szExeFile).trim_end_matches(".exe").to_string();
+                if id == fg {
+                    self.front = name.clone()
+                }
+                if id != 0 {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+                    let mut cpu = -1.;
+                    let mut mb = 0.;
+                    if !h.is_null() {
+                        let mut c = zeroed();
+                        let mut x = zeroed();
+                        let mut k = zeroed();
+                        let mut u = zeroed();
+                        if GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) != 0 {
+                            let total = ft(k) + ft(u);
+                            if let Some(&(birth, old)) = self.prev.get(&id) {
+                                if birth == ft(c) {
+                                    cpu = (100. * total.saturating_sub(old) as f32 / delta as f32)
+                                        .min(100.);
+                                }
+                            }
+                            map.insert(id, (ft(c), total));
+                        }
+                        let mut info: PROCESS_MEMORY_COUNTERS = zeroed();
+                        info.cb = size_of_val(&info) as _;
+                        if GetProcessMemoryInfo(h, &mut info, info.cb) != 0 {
+                            mb = info.WorkingSetSize as f32 / 1048576.;
+                        }
+                        CloseHandle(h);
+                    }
+                    self.rows.push(Row {
+                        name,
+                        pid: id,
+                        cpu,
+                        mb,
+                    });
+                }
+                ok = Process32NextW(snap, &mut e)
+            }
+            CloseHandle(snap);
+            self.prev = map;
+            self.order(mem);
+        }
+    }
+}
+
+fn drives(temperatures: &mut storage::Temperatures) -> Vec<super::Drive> {
+    let mut drives = Vec::new();
+    unsafe {
+        let mask = GetLogicalDrives();
+        for (index, letter) in ('A'..='Z').enumerate() {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let root = wide(&format!("{letter}:\\"));
+            if GetDriveTypeW(root.as_ptr()) != 3 {
+                continue;
+            }
+            let (mut free, mut total) = (0, 0);
+            if GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, null_mut()) != 0
+                && total > 0
+            {
+                let mut label = [0u16; 261];
+                let name = if GetVolumeInformationW(
+                    root.as_ptr(),
+                    label.as_mut_ptr(),
+                    label.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                ) != 0
+                {
+                    string(&label)
+                } else {
+                    String::new()
+                };
+                let mount = format!("{letter}:");
+                drives.push(super::Drive {
+                    temperature: temperatures.get(&mount),
+                    mount,
+                    name,
+                    used: total.saturating_sub(free),
+                    total,
+                });
+            }
+        }
+    }
+    drives
+}
+
+fn refresh_hz() -> Option<u32> {
+    unsafe {
+        let mut mode: DEVMODEW = zeroed();
+        mode.dmSize = size_of_val(&mode) as u16;
+        // A null device selects the primary display. Values 0 and 1 indicate
+        // the hardware's unspecified default, not measured refresh rates.
+        (EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+            && mode.dmFields & DM_DISPLAYFREQUENCY != 0
+            && mode.dmDisplayFrequency > 1)
+            .then_some(mode.dmDisplayFrequency)
+    }
+}
+
+impl ByteRates<u64> {
+    fn sample(&mut self, sample: &mut Sample) {
+        unsafe {
+            let mut table = null_mut();
+            if GetIfTable2(&mut table) != 0 {
+                return;
+            }
+            let now = Instant::now();
+            let rows =
+                std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            let active = rows.iter().filter(|row| {
+                row.OperStatus == 1
+                    && matches!(
+                        row.Type,
+                        IF_TYPE_ETHERNET_CSMACD
+                            | IF_TYPE_IEEE80211
+                            | IF_TYPE_WWANPP
+                            | IF_TYPE_WWANPP2
+                    )
+                    && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0
+            });
+            // Prefer the default route's interface. When it is a VPN, use
+            // the most active underlying physical interface for the label.
+            let mut primary = 0;
+            GetBestInterface(0, &mut primary);
+            if let Some(row) = active.clone().max_by_key(|row| {
+                (
+                    row.InterfaceIndex == primary,
+                    row.InOctets.saturating_add(row.OutOctets),
+                )
+            }) {
+                sample.network = string(if row.Alias[0] != 0 {
+                    &row.Alias
+                } else {
+                    &row.Description
+                });
+            }
+            sample.net = self.update(
+                now,
+                active.map(|row| (row.InterfaceLuid.Value, (row.InOctets, row.OutOctets))),
+            );
+            sample.net_total = self.totals();
+            FreeMibTable(table.cast());
+        }
+    }
+}
+pub(super) struct Sampler {
+    last: (u64, u64),
+    gpu: gpu::Gpu,
+    counters: performance::Counters,
+    network: ByteRates<u64>,
+    temperatures: storage::Temperatures,
+}
+
+impl Sampler {
+    pub(super) fn new() -> Self {
+        Self {
+            last: system(),
+            gpu: gpu::Gpu::new(),
+            counters: performance::Counters::new(),
+            network: ByteRates::default(),
+            temperatures: storage::Temperatures::default(),
+        }
+    }
+
+    pub(super) fn sample(&mut self, (details, sensors): (bool, bool)) -> Sample {
+        let mut s = Sample::default();
+        let t = system();
+        let dt = t.1.saturating_sub(self.last.1);
+        if dt > 0 {
+            s.cpu = Some(
+                (100. - 100. * t.0.saturating_sub(self.last.0) as f32 / dt as f32).clamp(0., 100.),
+            );
+        }
+        self.last = t;
+        unsafe {
+            let mut m: MEMORYSTATUSEX = zeroed();
+            m.dwLength = size_of_val(&m) as _;
+            if GlobalMemoryStatusEx(&mut m) != 0 {
+                s.gb = (m.ullTotalPhys - m.ullAvailPhys) as f32 / 1073741824.;
+                s.total = m.ullTotalPhys as f32 / 1073741824.;
+            }
+        }
+        let gpu = self.gpu.sample(details || sensors);
+        s.gpu = self.gpu.name().into();
+        s.gpu_load = gpu.load;
+        s.gpu_mhz = gpu.mhz;
+        s.vram_used = gpu.used;
+        s.vram_total = gpu.total;
+        s.shared = gpu.shared;
+        let counters = self.counters.sample(gpu.intel_igpu);
+        s.cpu = counters.group_usage.or(s.cpu);
+        s.mhz = counters.mhz;
+        s.disk = counters.disk;
+        self.network.sample(&mut s);
+        s.refresh_hz = refresh_hz();
+        (s.fps, s.frame_ms) = frames::sample();
+        s.sensors = Readings {
+            gpu_temp: gpu.temperature,
+            gpu_fan: gpu.fan,
+            cpu_power: counters.cpu_power,
+            gpu_power: gpu.power.or(counters.gpu_power),
+            ..Default::default()
+        };
+        if details {
+            s.drives = drives(&mut self.temperatures);
+        }
+        s
+    }
+}
+
+fn reg(path: &str, key: &str) -> String {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let mut buf = [0u16; 256];
+        let mut len = 512;
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(path).as_ptr(),
+            wide(key).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        );
+        string(&buf)
+    }
+}
+fn firmware(key: &str) -> String {
+    let value = reg(r"HARDWARE\DESCRIPTION\System\BIOS", key);
+    let value = value.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "to be filled by o.e.m."
+        | "default string"
+        | "system product name"
+        | "base board product name"
+        | "base board manufacturer"
+        | "n/a"
+        | "unknown" => String::new(),
+        _ => value.to_owned(),
+    }
+}
+fn ram_info() -> String {
+    unsafe {
+        let tag = u32::from_be_bytes(*b"RSMB");
+        let len = GetSystemFirmwareTable(tag, 0, null_mut(), 0);
+        if !(10..1024000).contains(&len) {
+            return String::new();
+        }
+        let mut raw = vec![0; len as usize];
+        GetSystemFirmwareTable(tag, 0, raw.as_mut_ptr(), len);
+        let mut b = &raw[8..];
+        while b.len() > 4 {
+            let size = b[1] as usize;
+            if size < 4 || size > b.len() {
+                break;
+            }
+            if b[0] == 17 && size > 33 && (b[12] != 0 || b[13] != 0) {
+                let s = u16::from_le_bytes([b[32], b[33]]);
+                let kind = match b[18] {
+                    26 => "DDR4",
+                    34 => "DDR5",
+                    30 => "LPDDR4",
+                    35 => "LPDDR5",
+                    _ => "",
+                };
+                if s > 0 && !kind.is_empty() {
+                    return format!("{kind}-{s}");
+                }
+            }
+            b = &b[size..];
+            if let Some(pos) = b.windows(2).position(|v| v == [0, 0]) {
+                b = &b[pos + 2..]
+            } else {
+                break;
+            }
+        }
+        String::new()
+    }
+}
+
+// Query variable-length records across all processor groups, including on
+// machines with more than 64 logical CPUs and heterogeneous cores.
+fn core_count() -> Option<usize> {
+    unsafe {
+        let mut bytes = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, null_mut(), &mut bytes);
+        let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+        if bytes == 0
+            || GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            ) == 0
+        {
+            return None;
+        }
+        let mut data = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes as usize);
+        let mut cores = 0;
+        while !data.is_empty() {
+            let len = u32::from_ne_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+            if len < 8 {
+                return None;
+            }
+            data = data.get(len..)?;
+            cores += 1;
+        }
+        Some(cores)
+    }
+}
+
+pub(super) fn machine() -> Machine {
+    let brand = reg(
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    );
+    Machine {
+        cpu: cpu_label(&brand),
+        model: firmware("SystemProductName"),
+        board: board_name(
+            &firmware("BaseBoardManufacturer"),
+            &firmware("BaseBoardProduct"),
+        ),
+        bios: firmware("BIOSVersion"),
+        ram: ram_info(),
+        cores: core_label(
+            core_count(),
+            unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize,
+        ),
+    }
+}
+
+fn additional(provider: &mut sensors::Sensors, gpu: String) -> (Instant, Readings) {
+    let wmi = provider.sample(&gpu);
+    let mut extra = hwinfo::sample(&gpu);
+    extra.supplement(wmi);
+    if extra.cpu_temp.is_none() || extra.cpu_power.is_none() {
+        extra.supplement(coretemp::sample());
+    }
+    (Instant::now(), extra)
+}
+
+pub(super) fn sensor_worker() -> Worker<String, (Instant, Readings)> {
+    Worker::new(sensors::Sensors::new, additional)
+}
+
+#[cfg(test)]
+pub(super) fn sample_additional(gpu: &str) -> Readings {
+    additional(&mut sensors::Sensors::new(), gpu.into()).1
+}

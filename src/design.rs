@@ -235,7 +235,7 @@ impl Widget {
                         edge + 28.,
                         ty,
                         74.,
-                        rate(self.stats.net[i]),
+                        rate(self.stats.data.net[i]),
                         11.5,
                         INK,
                         false,
@@ -302,13 +302,13 @@ impl Widget {
             .child(bar(18., 48., 364., 1., GRID));
         let secondary = [
             s.cores.clone(),
-            format!("{:.1} / {:.1} GB", s.gb, s.total),
+            format!("{:.1} / {:.1} GB", s.data.gb, s.data.total),
             String::from("最忙引擎"),
         ];
         let names = [
             s.cpu.clone(),
-            format!("{:.0} GB  {}", s.total.round(), s.ram),
-            s.gpu.clone(),
+            format!("{:.0} GB  {}", s.data.total.round(), s.ram),
+            s.data.gpu.clone(),
         ];
         for i in 0..3 {
             let y = 58. + i as f32 * 51.;
@@ -340,7 +340,10 @@ impl Widget {
             );
         }
         a = a.child(bar(18., 216., 364., 1., GRID));
-        for (i, (name, free, all)) in self.tasks.disks.iter().enumerate() {
+        for (i, drive) in s.data.drives.iter().take(2).enumerate() {
+            let name = &drive.mount;
+            let all = drive.total as f32 / 1073741824.;
+            let free = drive.total.saturating_sub(drive.used) as f32 / 1073741824.;
             let x = 18. + i as f32 * 192.;
             a = a
                 .child(text(x, 225., 28., name, 13., INK, true, false))
@@ -379,7 +382,7 @@ impl Widget {
                 179.,
                 264.,
                 97.,
-                format!("↓ {}", rate(s.net[0])),
+                format!("↓ {}", rate(s.data.net[0])),
                 12.,
                 MINT,
                 true,
@@ -389,7 +392,7 @@ impl Widget {
                 282.,
                 264.,
                 100.,
-                format!("↑ {}", rate(s.net[1])),
+                format!("↑ {}", rate(s.data.net[1])),
                 12.,
                 BLUE,
                 true,

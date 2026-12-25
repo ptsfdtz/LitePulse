@@ -82,6 +82,13 @@ impl Motion {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dashboard {
+    Overview,
+    Processes,
+    Sensors,
+}
+
 struct Widget {
     motion: Motion,
     animate_sample: bool,
@@ -89,8 +96,8 @@ struct Widget {
     stats: Stats,
     tasks: Tasks,
     drive_page: usize,
-    show_processes: bool,
-    process_page: usize,
+    dashboard_view: Dashboard,
+    list_page: usize,
     appearance: bool,
     module_page: usize,
     edit: Option<Edit>,
@@ -177,8 +184,8 @@ impl Widget {
             stats: Stats::new(),
             tasks: Tasks::default(),
             drive_page: 0,
-            show_processes: false,
-            process_page: 0,
+            dashboard_view: Dashboard::Overview,
+            list_page: 0,
             appearance: false,
             module_page: 0,
             edit: None,
@@ -214,8 +221,8 @@ impl Widget {
             }
             d.show = true;
             self.settings = false;
-            self.show_processes = false;
-            self.process_page = 0;
+            self.dashboard_view = Dashboard::Overview;
+            self.list_page = 0;
             self.hold_until = now + 3600;
             self.left = 0;
             self.delay_until = 0;
@@ -325,6 +332,13 @@ impl Widget {
         } else if d.test {
             let t = now - self.start;
             self.open = t > 550 && t < 14000;
+            // Exercise the on-demand inventory and return to the overview
+            // within the existing window self-test.
+            if (7000..11000).contains(&t) {
+                self.dashboard_view = Dashboard::Sensors;
+            } else if t >= 11000 {
+                self.dashboard_view = Dashboard::Overview;
+            }
         } else if grabbed() || (!d.hover && !self.extended) || now < self.delay_until {
             self.open = false;
             self.entered = 0
@@ -346,7 +360,7 @@ impl Widget {
             }
         }
         if self.open && !self.extended {
-            self.show_processes = false;
+            self.dashboard_view = Dashboard::Overview;
             self.extended = true;
             resize = Some(true);
             self.process = 0;
@@ -367,7 +381,12 @@ impl Widget {
             .items
             .iter()
             .any(|item| item.metric.needs_sensors());
-        if self.stats.poll(self.extended && !self.settings, sensors) {
+        let details = self.extended && !self.settings;
+        if self.stats.poll(
+            details,
+            sensors,
+            details && self.dashboard_view == Dashboard::Sensors,
+        ) {
             self.history.record(&self.stats);
             self.previous = previous;
             self.sample = now;

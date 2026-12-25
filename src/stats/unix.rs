@@ -13,6 +13,42 @@ use sysinfo::{
     System,
 };
 
+pub(super) fn sensor_worker() -> super::SensorWorker {
+    #[cfg(target_os = "macos")]
+    let init = || sysinfo::Components::new().ok();
+    #[cfg(target_os = "linux")]
+    let init = || ();
+    Worker::new(init, |_state, _| {
+        #[cfg(target_os = "linux")]
+        let rows = super::linux::sensor_rows();
+        #[cfg(target_os = "macos")]
+        let rows = {
+            let mut rows = Vec::new();
+            if let Some(components) = _state {
+                components.refresh(true);
+                for component in components.iter() {
+                    if let Some(t) = component
+                        .temperature()
+                        .filter(|t| (-50.0..=150.0).contains(t))
+                    {
+                        rows.push(super::SensorRow {
+                            device: "Mac".into(),
+                            label: component.label().to_owned(),
+                            value: format!("{t:.1} °C"),
+                        });
+                    }
+                }
+            }
+            rows
+        };
+        super::SensorReport {
+            at: Instant::now(),
+            readings: Default::default(),
+            rows,
+        }
+    })
+}
+
 pub(super) fn machine() -> Machine {
     let mut sys = System::new().ok();
     if let Some(s) = &mut sys {

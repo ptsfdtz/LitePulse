@@ -166,7 +166,27 @@ fn memory_card(stats: &Stats, p: f32) -> Div {
 
 impl Widget {
     pub(super) fn dashboard(&self, mut root: Div, d: &Desk, cx: &mut Context<Self>) -> Div {
-        let processes = self.show_processes;
+        let overview = self.dashboard_view == Dashboard::Overview;
+        if overview {
+            root = root.child(
+                box_at(506., 10., 108., 32.)
+                    .rounded(unit(10.))
+                    .bg(rgb(0x1c2a3a))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .cursor_pointer()
+                    .child(glyph(12., 7., 18., Icon::Board, MINT))
+                    .child(row_center(32., 0., 64., 32., "传感器", 13., INK))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.dashboard_view = Dashboard::Sensors;
+                            this.list_page = 0;
+                            dirty();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
         let switch = box_at(624., 10., 124., 32.)
             .rounded(unit(10.))
             .bg(rgb(0x1c2a3a))
@@ -176,14 +196,14 @@ impl Widget {
                 12.,
                 7.,
                 18.,
-                if processes {
+                if !overview {
                     Icon::Back
                 } else {
                     Icon::Processes
                 },
                 BLUE,
             ));
-        let switch = if processes {
+        let switch = if !overview {
             switch.child(row_center(33., 0., 82., 32., "返回概览", 13., INK))
         } else {
             switch
@@ -208,9 +228,11 @@ impl Widget {
             .child(row_text(
                 164.,
                 10.,
-                442.,
+                330.,
                 32.,
-                if self.stats.model.is_empty() {
+                if self.dashboard_view == Dashboard::Sensors {
+                    "传感器"
+                } else if self.stats.model.is_empty() {
                     "系统监控"
                 } else {
                     &self.stats.model
@@ -223,8 +245,12 @@ impl Widget {
             .child(switch.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.show_processes = !this.show_processes;
-                    this.process_page = 0;
+                    this.dashboard_view = if this.dashboard_view == Dashboard::Overview {
+                        Dashboard::Processes
+                    } else {
+                        Dashboard::Overview
+                    };
+                    this.list_page = 0;
                     dirty();
                     cx.notify()
                 }),
@@ -233,8 +259,10 @@ impl Widget {
                 key(764., 13., Icon::Settings, INK)
                     .on_mouse_down(MouseButton::Left, |_, _, _| send(21)),
             );
-        if processes {
-            return self.process_list(root, d, cx);
+        match self.dashboard_view {
+            Dashboard::Processes => return self.process_list(root, d, cx),
+            Dashboard::Sensors => return self.sensor_list(root, cx),
+            Dashboard::Overview => {}
         }
         let s = &self.stats;
         #[cfg(windows)]
@@ -611,10 +639,116 @@ impl Widget {
         a
     }
 
+    fn sensor_list(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        const ROWS: usize = 12;
+        let s = &self.stats;
+        let mut summary = Vec::new();
+        for (device, metrics) in [
+            (
+                s.cpu.as_str(),
+                &[Cpu, CpuMhz, CpuTemp, CpuFan, CpuPower][..],
+            ),
+            (
+                s.data.gpu.as_str(),
+                &[Gpu, GpuMhz, GpuTemp, GpuFan, GpuPower, Vram],
+            ),
+            (s.board.as_str(), &[SystemTemp, SystemFan]),
+        ] {
+            for &metric in metrics {
+                if metric.value(s).is_some() {
+                    summary.push(SensorRow {
+                        device: label(device).to_owned(),
+                        label: metric.info().1.into(),
+                        value: metric.label(s),
+                    });
+                }
+            }
+        }
+        for drive in &s.data.drives {
+            if let Some(t) = drive.temperature {
+                summary.push(SensorRow {
+                    device: format!("{}  {}", drive.mount, drive.name),
+                    label: "磁盘温度".into(),
+                    value: format!("{t:.0} °C"),
+                });
+            }
+        }
+        let channels = s.sensor_rows();
+        let count = summary.len() + channels.len();
+        let pages = count.div_ceil(ROWS).max(1);
+        let page = self.list_page.min(pages - 1);
+        let mut list = card(16., 52., 778., 472.)
+            .child(row_text(
+                22., 0., 290., 48., "设备", 13., FAINT, true, false,
+            ))
+            .child(row_text(
+                328.,
+                0.,
+                250.,
+                48.,
+                "传感器",
+                13.,
+                FAINT,
+                true,
+                false,
+            ))
+            .child(row_text(
+                594.,
+                0.,
+                160.,
+                48.,
+                "当前值",
+                13.,
+                FAINT,
+                true,
+                true,
+            ))
+            .child(bar(20., 47., 738., 1., GRID));
+        for (i, row) in summary
+            .iter()
+            .chain(channels)
+            .skip(page * ROWS)
+            .take(ROWS)
+            .enumerate()
+        {
+            let y = 51. + i as f32 * 31.;
+            list = list
+                .child(row_text(
+                    22.,
+                    y,
+                    290.,
+                    31.,
+                    &row.device,
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                ))
+                .child(row_text(
+                    328., y, 250., 31., &row.label, 13., INK, false, false,
+                ))
+                .child(row_text(
+                    594., y, 160., 31., &row.value, 13., MINT, true, true,
+                ));
+        }
+        list = list.child(row_text(
+            22.,
+            428.,
+            400.,
+            44.,
+            format!("共 {count} 项读数"),
+            12.,
+            FAINT,
+            false,
+            false,
+        ));
+        root.child(self.list_navigation(list, page, pages, cx))
+    }
+
     fn process_list(&self, root: Div, d: &Desk, cx: &mut Context<Self>) -> Div {
         const ROWS: usize = 12;
         let pages = self.tasks.rows.len().div_ceil(ROWS).max(1);
-        let page = self.process_page.min(pages - 1);
+        let page = self.list_page.min(pages - 1);
         let mut list = card(16., 52., 778., 472.)
             .child(row_text(
                 22.,
@@ -648,7 +782,7 @@ impl Widget {
                     let mut d = this.desk.borrow_mut();
                     d.mem = mem;
                     d.save();
-                    this.process_page = 0;
+                    this.list_page = 0;
                     this.tasks.order(mem);
                     dirty();
                     cx.notify()
@@ -726,32 +860,40 @@ impl Widget {
                     true,
                 ));
         }
-        list = list
-            .child(bar(20., 427., 738., 1., GRID))
-            .child(row_text(
-                22.,
-                428.,
-                400.,
-                44.,
-                if cfg!(windows) {
-                    format!("前台    {}", self.tasks.front)
-                } else {
-                    "CPU 占用按全部逻辑处理器折算".to_owned()
-                },
-                12.,
-                FAINT,
-                false,
-                false,
-            ))
-            .child(row_center(
-                664.,
-                428.,
-                56.,
-                44.,
-                format!("{} / {pages}", page + 1),
-                12.,
-                FAINT,
-            ));
+        list = list.child(row_text(
+            22.,
+            428.,
+            400.,
+            44.,
+            if cfg!(windows) {
+                format!("前台    {}", self.tasks.front)
+            } else {
+                "CPU 占用按全部逻辑处理器折算".to_owned()
+            },
+            12.,
+            FAINT,
+            false,
+            false,
+        ));
+        root.child(self.list_navigation(list, page, pages, cx))
+    }
+
+    fn list_navigation(
+        &self,
+        mut list: Div,
+        page: usize,
+        pages: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        list = list.child(bar(20., 427., 738., 1., GRID)).child(row_center(
+            664.,
+            428.,
+            56.,
+            44.,
+            format!("{} / {pages}", page + 1),
+            12.,
+            FAINT,
+        ));
         for (prev, x, kind) in [
             (true, 632., Icon::ChevronLeft),
             (false, 726., Icon::ChevronRight),
@@ -759,7 +901,7 @@ impl Widget {
             list = list.child(key(x, 437., kind, INK).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    this.process_page = if prev {
+                    this.list_page = if prev {
                         page.saturating_sub(1)
                     } else {
                         (page + 1).min(pages - 1)
@@ -769,6 +911,6 @@ impl Widget {
                 }),
             ));
         }
-        root.child(list)
+        list
     }
 }

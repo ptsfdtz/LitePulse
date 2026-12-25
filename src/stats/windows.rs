@@ -410,21 +410,51 @@ pub(super) fn machine() -> Machine {
     }
 }
 
-fn additional(provider: &mut sensors::Sensors, gpu: String) -> (Instant, Readings) {
-    let wmi = provider.sample(&gpu);
-    let mut extra = hwinfo::sample(&gpu);
+fn additional(
+    (provider, processors): &mut (sensors::Sensors, Option<performance::LogicalProcessors>),
+    (gpu, inventory): (String, bool),
+) -> super::SensorReport {
+    let mut rows = Vec::new();
+    let wmi = provider.sample(&gpu, inventory.then_some(&mut rows));
+    let mut extra = hwinfo::sample(&gpu, inventory.then_some(&mut rows));
     extra.supplement(wmi);
-    if extra.cpu_temp.is_none() || extra.cpu_power.is_none() {
-        extra.supplement(coretemp::sample());
+    if inventory || extra.cpu_temp.is_none() || extra.cpu_power.is_none() {
+        extra.supplement(coretemp::sample(inventory.then_some(&mut rows)));
     }
-    (Instant::now(), extra)
+    if inventory {
+        rows.sort_by_key(|row| {
+            ![" °C", " °F", " RPM", " ℃"]
+                .iter()
+                .any(|unit| row.value.ends_with(unit))
+        });
+        processors
+            .get_or_insert_with(performance::LogicalProcessors::new)
+            .append(&mut rows);
+    } else {
+        *processors = None;
+    }
+    super::SensorReport {
+        at: Instant::now(),
+        readings: extra,
+        rows,
+    }
 }
 
-pub(super) fn sensor_worker() -> Worker<String, (Instant, Readings)> {
-    Worker::new(sensors::Sensors::new, additional)
+pub(super) fn sensor_worker() -> super::SensorWorker {
+    Worker::new(|| (sensors::Sensors::new(), None), additional)
 }
 
 #[cfg(test)]
 pub(super) fn sample_additional(gpu: &str) -> Readings {
-    additional(&mut sensors::Sensors::new(), gpu.into()).1
+    let mut state = (sensors::Sensors::new(), None);
+    let _ = additional(&mut state, (gpu.into(), true));
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let report = additional(&mut state, (gpu.into(), true));
+    println!(
+        "Sensor channels: {}, logical CPU frequencies: {}, loads: {}",
+        report.rows.len(),
+        report.rows.iter().filter(|r| r.label == "实际频率").count(),
+        report.rows.iter().filter(|r| r.label == "占用率").count()
+    );
+    report.readings
 }

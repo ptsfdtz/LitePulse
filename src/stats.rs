@@ -34,6 +34,23 @@ pub(crate) struct Readings {
     pub system_temp: Option<f32>,
 }
 
+#[derive(Debug)]
+pub struct SensorRow {
+    pub device: String,
+    pub label: String,
+    pub value: String,
+}
+
+// A named channel can be shown even when its physical location is unknown.
+// Only the explicitly matched subset goes into the CPU and GPU cards.
+pub(super) struct SensorReport {
+    at: Instant,
+    readings: Readings,
+    rows: Vec<SensorRow>,
+}
+
+type SensorWorker = Worker<(String, bool), SensorReport>;
+
 struct Machine {
     cpu: String,
     model: String,
@@ -205,7 +222,6 @@ pub struct Sample {
     pub sensors: Readings,
 }
 
-#[cfg(any(windows, test))]
 impl Readings {
     fn supplement(&mut self, extra: Readings) {
         self.cpu_temp = self.cpu_temp.or(extra.cpu_temp);
@@ -275,10 +291,9 @@ pub struct Stats {
     pub ram: String,
     pub cores: String,
     worker: Worker<(bool, bool), Sample>,
-    #[cfg(windows)]
-    sensors: Worker<String, (Instant, Readings)>,
-    #[cfg(windows)]
-    extra: Option<(Instant, Readings)>,
+    sensors: Option<SensorWorker>,
+    extra: Option<SensorReport>,
+    inventory: bool,
     next: Instant,
     details: bool,
     sensors_needed: bool,
@@ -308,46 +323,56 @@ impl Stats {
             ram,
             cores,
             worker: Worker::new(Sampler::new, Sampler::sample),
-            #[cfg(windows)]
-            sensors: platform::sensor_worker(),
-            #[cfg(windows)]
+            sensors: None,
             extra: None,
+            inventory: false,
             next: Instant::now(),
             details: false,
             sensors_needed: false,
         }
     }
-    pub fn poll(&mut self, details: bool, sensors_needed: bool) -> bool {
+    pub fn sensor_rows(&self) -> &[SensorRow] {
+        self.extra
+            .as_ref()
+            .filter(|s| s.at.elapsed() < Duration::from_secs(3))
+            .map_or(&[], |s| &s.rows)
+    }
+
+    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> bool {
         let now = Instant::now();
         let sensors_needed = details || sensors_needed;
         if now >= self.next
             || (details && !self.details)
             || (sensors_needed && !self.sensors_needed)
+            || (inventory && !self.inventory)
         {
             let _ = self.worker.requests.try_send((details, sensors_needed));
-            #[cfg(windows)]
-            if sensors_needed {
-                let _ = self.sensors.requests.try_send(self.data.gpu.clone());
+            if (cfg!(windows) && sensors_needed) || inventory {
+                let sensors = self.sensors.get_or_insert_with(platform::sensor_worker);
+                let _ = sensors
+                    .requests
+                    .try_send((self.data.gpu.clone(), inventory));
             }
             self.next = now + Duration::from_secs(1);
         }
         self.details = details;
         self.sensors_needed = sensors_needed;
-        #[cfg(windows)]
-        if let Some(extra) = self.sensors.results.try_iter().last() {
+        self.inventory = inventory;
+        if let Some(extra) = self
+            .sensors
+            .as_ref()
+            .and_then(|worker| worker.results.try_iter().last())
+        {
             self.extra = Some(extra);
         }
-        let Some(data) = self.worker.results.try_iter().last() else {
+        let Some(mut data) = self.worker.results.try_iter().last() else {
             return false;
         };
-        #[cfg(windows)]
-        let mut data = data;
-        #[cfg(windows)]
         if sensors_needed
-            && let Some((time, extra)) = self.extra
-            && time.elapsed() < Duration::from_secs(3)
+            && let Some(extra) = &self.extra
+            && extra.at.elapsed() < Duration::from_secs(3)
         {
-            data.sensors.supplement(extra);
+            data.sensors.supplement(extra.readings);
         }
         self.val = [
             data.cpu.unwrap_or(-1.),

@@ -1,6 +1,76 @@
 use super::pdh::Query;
+use crate::stats::SensorRow;
+use std::collections::BTreeMap;
 use std::{mem::*, ptr::*};
 use windows_sys::Win32::System::{Power::*, Threading::*};
+
+// This query runs only while the expanded inventory is open. Numeric ordering
+// keeps group 0 CPU 10 after CPU 9. Skip the per-group and global subtotals.
+pub(super) struct LogicalProcessors {
+    query: Query,
+    mhz: isize,
+    usage: isize,
+    energy: isize,
+}
+
+impl LogicalProcessors {
+    pub(super) fn new() -> Self {
+        let query = Query::new();
+        let mhz = query.add(r"\Processor Information(*)\Actual Frequency");
+        let usage = query.add(r"\Processor Information(*)\% Processor Time");
+        let energy = query.add(r"\Energy Meter(*)\Power");
+        Self {
+            query,
+            mhz,
+            usage,
+            energy,
+        }
+    }
+
+    pub(super) fn append(&mut self, rows: &mut Vec<SensorRow>) {
+        if !self.query.collect() {
+            return;
+        }
+        let mut cpus = BTreeMap::new();
+        for (i, counter) in [self.mhz, self.usage].into_iter().enumerate() {
+            self.query.array(counter, |name, v| {
+                let id = String::from_utf16_lossy(name);
+                if let Some((group, cpu)) = id.split_once(',')
+                    && let (Ok(group), Ok(cpu)) = (group.parse::<u16>(), cpu.parse::<u16>())
+                {
+                    cpus.entry((group, cpu)).or_insert([None; 2])[i] = Some(v);
+                }
+            });
+        }
+        for ((group, cpu), [mhz, load]) in cpus {
+            let device = format!("CPU · 组 {group} · 逻辑处理器 {cpu}");
+            if let Some(n) = mhz.filter(|v| (1.0..=20000.).contains(v)) {
+                rows.push(SensorRow {
+                    device: device.clone(),
+                    label: "实际频率".into(),
+                    value: format!("{n:.0} MHz"),
+                });
+            }
+            if let Some(n) = load {
+                rows.push(SensorRow {
+                    device,
+                    label: "占用率".into(),
+                    value: format!("{:.1} %", n.min(100.)),
+                });
+            }
+        }
+        self.query.array(self.energy, |name, mw| {
+            let id = String::from_utf16_lossy(name);
+            if id.starts_with("RAPL_") && (0.0..=5_000_000.).contains(&mw) {
+                rows.push(SensorRow {
+                    device: "Windows · RAPL".into(),
+                    label: id,
+                    value: format!("{:.2} W", mw / 1000.),
+                });
+            }
+        });
+    }
+}
 
 pub(super) struct Counters {
     query: Query,

@@ -1,19 +1,19 @@
 //! Optional HWiNFO SM2 shared memory. Only copy while holding the writer's mutex.
 use super::sensors::{Readings, Scan, Source, known_igpu, model_key};
-use crate::wide;
+use crate::{stats::SensorRow, wide};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
     System::{Diagnostics::Debug::ReadProcessMemory, Memory::*, Threading::*},
 };
 
-pub(super) fn sample(gpu_name: &str) -> Readings {
+pub(super) fn sample(gpu_name: &str, rows: Option<&mut Vec<SensorRow>>) -> Readings {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     snapshot()
-        .and_then(|data| parse(&data, gpu_name, now))
+        .and_then(|data| parse(&data, gpu_name, now, rows))
         .unwrap_or_default()
 }
 
@@ -73,11 +73,93 @@ fn word(data: &[u8], offset: usize) -> Option<usize> {
     Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
 }
 
-fn string(field: &[u8]) -> String {
+fn terminated(field: &[u8]) -> &[u8] {
     let end = field.iter().position(|&c| c == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end])
+    &field[..end]
+}
+
+fn string(field: &[u8]) -> String {
+    String::from_utf8_lossy(terminated(field))
         .trim()
         .to_ascii_lowercase()
+}
+
+const MAX_CHANNELS: usize = 1024;
+
+// Prefer the original, case-preserving name. Fall back to the UTF-8 display
+// name if the original uses an unrepresentable local code page.
+fn display_name(record: &[u8], start: usize, utf8: usize) -> String {
+    let original = &record[start..start + 128];
+    let local = &record[start + 128..start + 256];
+    let name = [
+        original,
+        record.get(utf8..utf8 + 128).unwrap_or_default(),
+        local,
+    ]
+    .into_iter()
+    .filter_map(|s| std::str::from_utf8(terminated(s)).ok())
+    .map(str::trim)
+    .find(|s| !s.is_empty());
+    if let Some(name) = name {
+        return name.replace(char::is_control, " ");
+    }
+    // Older layouts lack a UTF-8 field. Keep the readable parts even if a
+    // symbol in the local code page (e.g. a trademark) cannot be decoded.
+    String::from_utf8_lossy(terminated(original))
+        .trim()
+        .replace(char::is_control, " ")
+}
+
+fn unit_bytes(row: &[u8]) -> &[u8] {
+    row.get(444..460)
+        .filter(|u| u[0] != 0)
+        .unwrap_or(&row[268..284])
+}
+
+fn channel(groups: &std::slice::ChunksExact<'_, u8>, row: &[u8]) -> Option<SensorRow> {
+    if word(row, 0)? == 0 {
+        return None; // SENSOR_TYPE_NONE
+    }
+    let group = groups.clone().nth(word(row, 4)?)?;
+    let n = f64::from_le_bytes(row[284..292].try_into().ok()?);
+    if !n.is_finite() || n.abs() > f32::MAX as f64 {
+        return None;
+    }
+    let device = display_name(group, 8, 264);
+    let label = display_name(row, 12, 316);
+    if device.is_empty() || label.is_empty() {
+        return None;
+    }
+    let bytes = terminated(unit_bytes(row));
+    let unit = match std::str::from_utf8(bytes) {
+        Ok(s) => s.trim().replace(char::is_control, " "),
+        // Legacy ANSI units may include single-byte ° and µ.
+        Err(_) => bytes
+            .iter()
+            .copied()
+            .map(char::from)
+            .filter(|c| !c.is_control())
+            .collect(),
+    };
+    let mut value = if n == 0. {
+        "0".to_owned()
+    } else if (0.001..1e12).contains(&n.abs()) {
+        format!("{n:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    } else {
+        format!("{n:.3e}")
+    };
+    if !unit.is_empty() {
+        value.push(' ');
+        value.push_str(&unit);
+    }
+    Some(SensorRow {
+        device,
+        label,
+        value,
+    })
 }
 
 // Motherboard groups frequently use the board model followed by the
@@ -106,7 +188,12 @@ fn board(group: &str) -> bool {
 
 // SM2 uses packed little-endian records. Version 2 appends UTF-8 display
 // strings, so use the declared strides and the original English names.
-fn parse(data: &[u8], gpu_name: &str, now: u64) -> Option<Readings> {
+fn parse(
+    data: &[u8],
+    gpu_name: &str,
+    now: u64,
+    inventory: Option<&mut Vec<SensorRow>>,
+) -> Option<Readings> {
     if !matches!(data.get(..4)?, b"SiWH" | b"HWiS") || !matches!(word(data, 4)?, 1 | 2) {
         return None;
     }
@@ -127,6 +214,7 @@ fn parse(data: &[u8], gpu_name: &str, now: u64) -> Option<Readings> {
     let header = if word(data, 8)? == 0 { 44 } else { 48 };
     let (groups, end) = section(20, 264, header)?;
     let (rows, _) = section(32, 316, end)?;
+    let inventory = inventory.map(|out| (out, groups.clone(), rows.clone()));
     let groups: Vec<_> = groups.map(|g| string(&g[8..136])).collect();
     let key = model_key(gpu_name);
     let is_gpu = |group: &str| {
@@ -192,10 +280,7 @@ fn parse(data: &[u8], gpu_name: &str, now: u64) -> Option<Readings> {
         };
         let label = string(&row[12..140]);
         // v2 supplies a UTF-8 unit. v1 may encode the degree sign as ANSI 0xb0.
-        let unit = row
-            .get(444..460)
-            .filter(|u| u[0] != 0)
-            .unwrap_or(&row[268..284]);
+        let unit = unit_bytes(row);
         let unit = string(unit.strip_prefix(&[0xb0]).unwrap_or(unit));
         let mut v = f64::from_le_bytes(row[284..292].try_into().ok()?) as f32;
         let kind = match kind {
@@ -219,6 +304,14 @@ fn parse(data: &[u8], gpu_name: &str, now: u64) -> Option<Readings> {
             _ => continue,
         };
         scan.record(source, kind, &label, v);
+    }
+    // No inventory is published if validation of a subsequent record failed.
+    // The cap applies only to the list, never to the primary sensor scan.
+    if let Some((out, groups, rows)) = inventory {
+        out.extend(
+            rows.filter_map(|row| channel(&groups, row))
+                .take(MAX_CHANNELS),
+        );
     }
     Some(scan.finish())
 }
@@ -281,7 +374,7 @@ mod tests {
     #[test]
     fn respects_units_and_adapter() {
         let data = fixture();
-        let v = parse(&data, "Intel UHD Graphics", 103).unwrap();
+        let v = parse(&data, "Intel UHD Graphics", 103, None).unwrap();
         assert_eq!(
             (v.cpu_temp, v.cpu_power, v.cpu_fan),
             (Some(50.), Some(32.5), Some(1150.))
@@ -290,7 +383,7 @@ mod tests {
             (v.gpu_temp, v.gpu_power, v.gpu_fan),
             (Some(49.), Some(5.), Some(0.))
         );
-        assert_eq!(parse(&data, "Other GPU", 103).unwrap().gpu_fan, None);
+        assert_eq!(parse(&data, "Other GPU", 103, None).unwrap().gpu_fan, None);
         assert_eq!(v.system_fan, Some(2000.));
     }
 
@@ -311,13 +404,13 @@ mod tests {
             (2, 3, "GPU Fan 2", "RPM", 1430.),
         ];
         let data = mapping(&groups, &rows);
-        let v = parse(&data, "Intel UHD Graphics 770", 101).unwrap();
+        let v = parse(&data, "Intel UHD Graphics 770", 101, None).unwrap();
         assert_eq!(
             (v.cpu_temp, v.gpu_temp, v.gpu_power),
             (Some(51.), Some(49.), Some(2.125))
         );
         assert_eq!(v.gpu_fan, None);
-        let v = parse(&data, "GeForce RTX 3070", 101).unwrap();
+        let v = parse(&data, "GeForce RTX 3070", 101, None).unwrap();
         assert_eq!(
             (v.gpu_temp, v.gpu_power, v.gpu_fan),
             (None, None, Some(1430.))
@@ -326,7 +419,7 @@ mod tests {
             &[groups[0], groups[1], "iGPU [#1]: UHD Graphics 770"],
             &rows,
         );
-        let v = parse(&duplicate, "UHD Graphics 770", 101).unwrap();
+        let v = parse(&duplicate, "UHD Graphics 770", 101, None).unwrap();
         assert_eq!((v.gpu_temp, v.gpu_power, v.gpu_fan), (None, None, None));
     }
 
@@ -352,7 +445,7 @@ mod tests {
                 (2, 3, "CPU Fan", "RPM", 3200.),
             ],
         );
-        let v = parse(&data, "RTX", 101).unwrap();
+        let v = parse(&data, "RTX", 101, None).unwrap();
         assert_eq!((v.cpu_temp, v.system_temp), (Some(60.), Some(37.)));
         assert_eq!(
             (v.cpu_fan, v.system_fan, v.gpu_fan),
@@ -366,17 +459,80 @@ mod tests {
         let row = &mut data[48 + 3 * 392..];
         let label = b"CPU CCD1 (Tdie)";
         row[12..12 + label.len()].copy_from_slice(label);
-        assert_eq!(parse(&data, "", 101).unwrap().cpu_temp, Some(50.));
+        assert_eq!(parse(&data, "", 101, None).unwrap().cpu_temp, Some(50.));
         data[48 + 3 * 392 + 4] = 2; // Same label under the motherboard
-        assert_eq!(parse(&data, "", 101).unwrap().cpu_temp, None);
+        assert_eq!(parse(&data, "", 101, None).unwrap().cpu_temp, None);
+    }
+
+    #[test]
+    fn inventory_preserves_raw_units_case_and_other_devices() {
+        let cpu = "CPU [#0]: Intel Core i7-13620H: Enhanced";
+        let data = mapping(
+            &[cpu, "GPU [#0]: Intel(R) UHD Graphics", "S.M.A.R.T.: NVMe"],
+            &[
+                (0, 1, "CPU Package", "°F", 122.),
+                (0, 1, "GT Cores", "°C", 48.),
+                (0, 5, "GT Cores Power", "mW", 2230.),
+                (0, 2, "Core VIDs", "V", 0.945),
+                (1, 6, "GPU Clock", "MHz", 1150.),
+                (2, 7, "Drive Remaining Life", "%", 99.),
+                (2, 8, "Read Errors", "", 0.),
+                (2, 8, "Unavailable", "MB", f64::NAN),
+                (2, 0, "Unused", "", 123.),
+            ],
+        );
+        let mut rows = Vec::new();
+        let v = parse(&data, "Intel UHD Graphics", 102, Some(&mut rows)).unwrap();
+        assert_eq!(
+            (v.cpu_temp, v.gpu_temp, v.gpu_power),
+            (Some(50.), Some(48.), Some(2.23))
+        );
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0].device, cpu);
+        assert_eq!(rows[0].value, "122 °F");
+        assert_eq!(rows[2].value, "2230 mW");
+        assert_eq!(rows[3].label, "Core VIDs");
+        assert_eq!(rows[3].value, "0.945 V");
+        assert_eq!(rows[4].value, "1150 MHz");
+        assert_eq!(rows[5].device, "S.M.A.R.T.: NVMe");
+        assert_eq!(rows[6].value, "0");
+    }
+
+    #[test]
+    fn inventory_supports_legacy_units_and_utf8_fallback_names() {
+        let mut data = mapping(&["Board"], &[(0, 1, "", " C", 32.)]);
+        let row = &mut data[48 + 392..];
+        row[268] = 0xb0;
+        let name = "主板温度".as_bytes();
+        row[316..316 + name.len()].copy_from_slice(name);
+        let mut rows = Vec::new();
+        parse(&data, "", 101, Some(&mut rows)).unwrap();
+        assert_eq!(rows[0].label, "主板温度");
+        assert_eq!(rows[0].value, "32 °C");
+    }
+
+    #[test]
+    fn inventory_limit_does_not_hide_a_late_package_sensor() {
+        let mut source = vec![(0, 6, "Clock", "MHz", 1600.); MAX_CHANNELS + 1];
+        source.push((0, 1, "CPU Package", "°C", 64.));
+        let data = mapping(&["CPU [#0]: Intel"], &source);
+        let mut rows = Vec::new();
+        let v = parse(&data, "", 101, Some(&mut rows)).unwrap();
+        assert_eq!(rows.len(), MAX_CHANNELS);
+        assert_eq!(v.cpu_temp, Some(64.));
     }
 
     #[test]
     fn rejects_stale_truncated_and_corrupt_mappings() {
         let mut data = fixture();
-        assert!(parse(&data, "", 140).is_none());
-        assert!(parse(&data[..data.len() - 1], "", 101).is_none());
+        let mut rows = Vec::new();
+        assert!(parse(&data, "", 140, Some(&mut rows)).is_none());
+        assert!(parse(&data[..data.len() - 1], "", 101, Some(&mut rows)).is_none());
+        let last = data.len() - 460;
+        data[last + 4] = 42; // invalid group after otherwise valid readings
+        assert!(parse(&data, "", 101, Some(&mut rows)).is_none());
         data[36..44].fill(255);
-        assert!(parse(&data, "", 101).is_none());
+        assert!(parse(&data, "", 101, Some(&mut rows)).is_none());
+        assert!(rows.is_empty());
     }
 }

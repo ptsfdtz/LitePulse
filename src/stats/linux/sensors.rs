@@ -9,6 +9,55 @@ fn input_channel(file: &Path) -> Option<&str> {
     file.file_name()?.to_str()?.strip_suffix("_input")
 }
 
+// Only walk the full hwmon tree while the sensor list is open. Keep anonymous
+// channels under their original controller and never infer a CPU/GPU assignment.
+pub(super) fn inventory(root: &Path) -> Vec<crate::stats::SensorRow> {
+    let mut rows = Vec::new();
+    for dir in paths(root) {
+        if text(dir.join("device/power/runtime_status")) == "suspended" {
+            continue;
+        }
+        let chip = text(dir.join("name"));
+        let id = dir.file_name().unwrap_or_default().to_string_lossy();
+        let device = format!("{chip} ({id})");
+        for file in paths(&dir) {
+            let Some(channel) = input_channel(&file) else {
+                continue;
+            };
+            let kind = channel.trim_end_matches(|c: char| c.is_ascii_digit());
+            if kind == channel {
+                continue;
+            }
+            let Ok(n) = text(&file).parse::<i64>() else {
+                continue;
+            };
+            let value = match kind {
+                "temp" if (-50_000..=150_000).contains(&n) => format!("{:.1} °C", n as f64 / 1000.),
+                "fan" if (0..65535).contains(&n) => format!("{n} RPM"),
+                "power" => format!("{:.2} W", n as f64 / 1e6),
+                "in" => format!("{:.3} V", n as f64 / 1000.),
+                "curr" => format!("{:.3} A", n as f64 / 1000.),
+                "freq" => format!("{:.1} MHz", n as f64 / 1e6),
+                "humidity" => format!("{:.1} %", n as f64 / 1000.),
+                "energy" => format!("{:.2} J", n as f64 / 1e6),
+                _ => continue,
+            };
+            let label = text(dir.join(format!("{channel}_label")));
+            rows.push(crate::stats::SensorRow {
+                device: device.clone(),
+                label: if label.is_empty() {
+                    channel.into()
+                } else {
+                    label
+                },
+                value,
+            });
+        }
+    }
+    rows.sort_by(|a, b| (&a.device, &a.label).cmp(&(&b.device, &b.label)));
+    rows
+}
+
 fn maximum(files: &[PathBuf], limit: u64) -> Option<f32> {
     files
         .iter()

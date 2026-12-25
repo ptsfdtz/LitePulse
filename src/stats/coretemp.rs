@@ -32,10 +32,26 @@ struct Data {
 const LEGACY_SIZE: usize = offset_of!(Data, version);
 const _: () = assert!(LEGACY_SIZE == 2688 && size_of::<Data>() == 4740);
 
-pub(super) fn sample() -> Readings {
+pub(super) fn sample(rows: Option<&mut Vec<crate::stats::SensorRow>>) -> Readings {
     let Some(data) = snapshot() else {
         return Readings::default();
     };
+    if let Some(rows) = rows
+        && data.topology_valid()
+    {
+        for pkg in 0..data.packages as usize {
+            for i in 0..data.cores as usize {
+                let raw = data.temperatures[pkg * data.cores as usize + i];
+                if let Some(t) = data.celsius(raw, pkg) {
+                    rows.push(crate::stats::SensorRow {
+                        device: format!("Core Temp · CPU {pkg}"),
+                        label: format!("核心 {i}"),
+                        value: format!("{t:.1} °C"),
+                    });
+                }
+            }
+        }
+    }
     data.readings()
 }
 
@@ -91,12 +107,16 @@ fn snapshot() -> Option<Data> {
 }
 
 impl Data {
-    fn celsius(&self, raw: f32) -> Option<f32> {
+    fn topology_valid(&self) -> bool {
+        (1..=128).contains(&self.packages) && (1..=256 / self.packages).contains(&self.cores)
+    }
+
+    fn celsius(&self, raw: f32, pkg: usize) -> Option<f32> {
         let value = match (self.fahrenheit, self.delta) {
             (0, 0) => raw,
             (1, 0) => (raw - 32.) / 1.8,
-            (0, 1) if (40..=150).contains(&self.tj_max[0]) && raw >= 0. => {
-                self.tj_max[0] as f32 - raw
+            (0, 1) if (40..=150).contains(&self.tj_max[pkg]) && raw >= 0. => {
+                self.tj_max[pkg] as f32 - raw
             }
             // The SDK doesn't specify the unit of TjMax in Fahrenheit mode.
             _ => return None,
@@ -105,13 +125,13 @@ impl Data {
     }
 
     fn readings(&self) -> Readings {
-        if !(1..=128).contains(&self.packages) || !(1..=256 / self.packages).contains(&self.cores) {
+        if !self.topology_valid() {
             return Readings::default();
         }
         // Match the other Windows providers' package #0 selection.
         let cpu_temp = self.temperatures[..self.cores as usize]
             .iter()
-            .filter_map(|&t| self.celsius(t))
+            .filter_map(|&t| self.celsius(t, 0))
             .reduce(f32::max);
         let watts = self.power[0];
         let cpu_power =

@@ -1,6 +1,10 @@
 //! Optional local WMI providers. COM objects stay on the sampling thread.
 pub(super) use super::Readings;
-use std::time::{Duration, Instant};
+use crate::stats::SensorRow;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::System::{
         Com::*,
@@ -26,7 +30,11 @@ impl Sensors {
         }
     }
 
-    pub(super) fn sample(&mut self, gpu_name: &str) -> Readings {
+    pub(super) fn sample(
+        &mut self,
+        gpu_name: &str,
+        mut rows: Option<&mut Vec<SensorRow>>,
+    ) -> Readings {
         if !self.initialized {
             return Readings::default();
         }
@@ -44,11 +52,16 @@ impl Sensors {
             .collect();
             self.retry = Instant::now() + Duration::from_secs(30);
         }
-        self.providers.retain(|p| {
-            if let Some(sample) = p.sample(gpu_name) {
+        self.providers.retain_mut(|p| {
+            let start = rows.as_ref().map_or(0, |r| r.len());
+            if let Some(sample) = p.sample(gpu_name, rows.as_deref_mut()) {
                 values.supplement(sample);
                 true
             } else {
+                // Don't publish half a namespace if WMI timed out mid-query.
+                if let Some(rows) = &mut rows {
+                    rows.truncate(start);
+                }
                 false
             }
         });
@@ -111,6 +124,8 @@ struct Provider {
     service: IWbemServices,
     gpus: Vec<(String, String)>,
     numeric: Option<&'static str>,
+    open_hardware: bool,
+    devices: Option<HashMap<String, String>>,
 }
 
 fn connect_service(namespace: &str) -> Option<IWbemServices> {
@@ -154,6 +169,8 @@ impl Provider {
                 service,
                 gpus,
                 numeric,
+                open_hardware: false,
+                devices: None,
             });
         }
         query(
@@ -173,16 +190,27 @@ impl Provider {
             service,
             gpus,
             numeric,
+            open_hardware: namespace.ends_with("OpenHardwareMonitor"),
+            devices: None,
         })
     }
 
-    fn sample(&self, gpu_name: &str) -> Option<Readings> {
+    fn sample(
+        &mut self,
+        gpu_name: &str,
+        mut rows: Option<&mut Vec<SensorRow>>,
+    ) -> Option<Readings> {
         if let Some(class) = self.numeric {
             let mut scan = Scan::default();
             let mut found = false;
-            let sql = format!(
-                "SELECT Name, ElementName, CurrentReading, BaseUnits, UnitModifier FROM {class}"
-            );
+            let sql = if rows.is_some() {
+                // Some firmware providers lack the optional RateUnits field.
+                format!("SELECT * FROM {class}")
+            } else {
+                format!(
+                    "SELECT Name, ElementName, CurrentReading, BaseUnits, UnitModifier FROM {class}"
+                )
+            };
             query(&self.service, &sql, |row| {
                 let number = |name| {
                     let v = property(row, name)?;
@@ -198,14 +226,41 @@ impl Provider {
                 ) else {
                     return;
                 };
-                let Some((kind, value)) = cim_reading(unit, scale, raw) else {
-                    return;
+                let rate = if rows.is_some() {
+                    number(w!("RateUnits")).unwrap_or(0)
+                } else {
+                    0
                 };
-                for name in [w!("Name"), w!("ElementName")] {
-                    if let Some(name) = string(row, name) {
+                let reading = if rate == 0 {
+                    cim_reading(unit, scale, raw)
+                } else {
+                    None
+                };
+                if rows.is_none() && reading.is_none() {
+                    return;
+                }
+                let names = [w!("Name"), w!("ElementName")].map(|key| string(row, key));
+                if let Some((kind, value)) = reading {
+                    for name in names.iter().flatten() {
                         found = true;
                         scan.record(Source::Board, kind, &name.to_ascii_lowercase(), value);
                     }
+                }
+                if let Some(rows) = &mut rows
+                    && let Some(label) = names.into_iter().flatten().find(|n| !n.trim().is_empty())
+                    && let Some(value) = numeric_value(unit, scale, raw, rate)
+                {
+                    found = true;
+                    rows.push(SensorRow {
+                        device: if class == "NumericSensor" {
+                            "IPMI"
+                        } else {
+                            "DCIM"
+                        }
+                        .into(),
+                        label,
+                        value,
+                    });
                 }
             })?;
             return found.then(|| scan.finish());
@@ -213,45 +268,167 @@ impl Provider {
         let gpu = matching_gpu(&self.gpus, gpu_name);
         let mut scan = Scan::for_gpu(gpu_name, &self.gpus);
         let mut found = false;
-        query(
-            &self.service,
+        // Only fetch non-GPU device names for the expanded inventory, once
+        // per provider connection. The ordinary poll keeps the filtered WQL.
+        if rows.is_some() && self.devices.is_none() {
+            let mut devices = HashMap::new();
+            if query(
+                &self.service,
+                "SELECT Identifier, Name FROM Hardware",
+                |row| {
+                    if let (Some(id), Some(name)) =
+                        (string(row, w!("Identifier")), string(row, w!("Name")))
+                        && !name.trim().is_empty()
+                    {
+                        devices.insert(id, name);
+                    }
+                },
+            )
+            .is_some()
+            {
+                self.devices = Some(devices);
+            }
+        }
+        let sql = if rows.is_some() {
+            "SELECT Parent, Name, SensorType, Value FROM Sensor"
+        } else {
             "SELECT Parent, Name, SensorType, Value FROM Sensor \
-             WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'",
-            |row| {
-                let (Some(parent), Some(name), Some(kind), Some(value)) = (
-                    string(row, w!("Parent")),
-                    string(row, w!("Name")),
-                    string(row, w!("SensorType")),
-                    property(row, w!("Value")),
-                ) else {
-                    return;
-                };
-                if matches!(value.vt(), VT_R4 | VT_R8)
-                    && let Ok(value) = f64::try_from(&value)
+             WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'"
+        };
+        query(&self.service, sql, |row| {
+            let (Some(parent), Some(name), Some(kind), Some(value)) = (
+                string(row, w!("Parent")),
+                string(row, w!("Name")),
+                string(row, w!("SensorType")),
+                property(row, w!("Value")),
+            ) else {
+                return;
+            };
+            if matches!(value.vt(), VT_R4 | VT_R8)
+                && let Ok(value) = f64::try_from(&value)
+            {
+                found = true;
+                scan.add(
+                    &parent,
+                    gpu,
+                    &kind,
+                    &name.to_ascii_lowercase(),
+                    value as f32,
+                );
+                if let Some(rows) = &mut rows
+                    && !name.trim().is_empty()
+                    && let Some(value) = monitor_value(&kind, value, self.open_hardware)
                 {
-                    found = true;
-                    scan.add(
-                        &parent,
-                        gpu,
-                        &kind,
-                        &name.to_ascii_lowercase(),
-                        value as f32,
-                    );
+                    let device = self
+                        .devices
+                        .as_ref()
+                        .and_then(|devices| devices.get(&parent))
+                        .unwrap_or(&parent);
+                    let provider = if self.open_hardware { "OHM" } else { "LHM" };
+                    rows.push(SensorRow {
+                        device: format!("{provider} · {device}"),
+                        label: name,
+                        value,
+                    });
                 }
-            },
-        )?;
+            }
+        })?;
         // A namespace may remain registered after its monitor has closed.
         found.then(|| scan.finish())
     }
 }
 
-// CIM_NumericSensor uses a decimal exponent and DMTF BaseUnits. Never infer
-// current RPM from a requested speed or the SMBIOS nominal speed.
-fn cim_reading(unit: i32, exponent: i32, raw: i32) -> Option<(&'static str, f32)> {
+fn quantity(value: f64, unit: &str) -> String {
+    let text = if value != 0. && value.abs() < 0.001 {
+        format!("{value:.2e}")
+    } else {
+        let rendered = format!("{value:.3}");
+        rendered
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    if unit.is_empty() {
+        text
+    } else {
+        format!("{text} {unit}")
+    }
+}
+
+// LHM and OHM use the same type names but OHM reports throughput in MiB/s.
+// Released LHM 0.9.6 and OHM use GiB for Data and MiB for SmallData.
+fn monitor_value(kind: &str, value: f64, open_hardware: bool) -> Option<String> {
+    if !value.is_finite() || value.abs() >= f32::MAX as f64 {
+        return None;
+    }
+    let unit = match kind {
+        "Temperature" if !(-273.15..=250.).contains(&value) => return None,
+        "Fan" if !(0.0..65535.).contains(&value) => return None,
+        "Voltage" => "V",
+        "Current" => "A",
+        "Power" => "W",
+        "Clock" => "MHz",
+        "Temperature" => "°C",
+        "Control" | "Level" | "Load" | "Humidity" => "%",
+        "Frequency" => "Hz",
+        "Fan" => "RPM",
+        "Flow" => "L/h",
+        "Factor" => "×",
+        "Data" => "GiB",
+        "SmallData" => "MiB",
+        "Throughput" if open_hardware => "MiB/s",
+        "Throughput" => {
+            return Some(if value >= 1_073_741_824. {
+                quantity(value / 1_073_741_824., "GiB/s")
+            } else if value >= 1_048_576. {
+                quantity(value / 1_048_576., "MiB/s")
+            } else if value >= 1024. {
+                quantity(value / 1024., "KiB/s")
+            } else {
+                quantity(value, "B/s")
+            });
+        }
+        "TimeSpan" => "s",
+        "Timing" => "ns",
+        "Energy" => "mWh",
+        "Noise" => "dBA",
+        "Conductivity" => "µS/cm",
+        _ => "",
+    };
+    Some(quantity(value, unit))
+}
+
+// BaseUnits and RateUnits match the DMTF CIM_NumericSensor value maps.
+// Preserve the reported units in the inventory, including rates, even when
+// they are unsuitable for the dedicated CPU/GPU cards.
+fn numeric_value(unit: i32, exponent: i32, raw: i32, rate: i32) -> Option<String> {
+    const UNITS: [&str; 67] = [
+        "", "", "°C", "°F", "K", "V", "A", "W", "J", "C", "VA", "nit", "lm", "lx", "cd", "kPa",
+        "psi", "N", "CFM", "RPM", "Hz", "s", "min", "h", "d", "wk", "mil", "in", "ft", "in³",
+        "ft³", "m", "cm³", "m³", "L", "fl oz", "rad", "sr", "rev", "cycles", "g", "oz", "lb",
+        "ft·lb", "oz·in", "G", "Gb", "H", "F", "Ω", "S", "mol", "Bq", "ppm", "dB", "dBA", "dBC",
+        "Gy", "Sv", "K", "bit", "B", "word", "dword", "qword", "%", "Pa",
+    ];
+    const RATES: [&str; 10] = [
+        "", "/µs", "/ms", "/s", "/min", "/h", "/d", "/wk", "/mo", "/yr",
+    ];
+    let unit = UNITS.get(unit as usize)?;
+    let rate = RATES.get(rate as usize)?;
+    let value = cim_value(exponent, raw)?;
+    Some(quantity(value, &format!("{unit}{rate}")))
+}
+
+fn cim_value(exponent: i32, raw: i32) -> Option<f64> {
     if !(-9..=9).contains(&exponent) || matches!(raw, -1 | 65535 | i32::MIN | i32::MAX) {
         return None;
     }
-    let value = raw as f32 * 10f32.powi(exponent);
+    Some(raw as f64 * 10f64.powi(exponent))
+}
+
+// CIM_NumericSensor uses a decimal exponent and DMTF BaseUnits. Never infer
+// current RPM from a requested speed or the SMBIOS nominal speed.
+fn cim_reading(unit: i32, exponent: i32, raw: i32) -> Option<(&'static str, f32)> {
+    let value = cim_value(exponent, raw)? as f32;
     match unit {
         2 => Some(("Temperature", value)),
         3 => Some(("Temperature", (value - 32.) / 1.8)),
@@ -542,6 +719,38 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_preserves_monitor_units_and_supported_zeroes() {
+        for (kind, value, expected) in [
+            ("Fan", 0., "0 RPM"),
+            ("Control", 70., "70 %"),
+            ("Clock", 1875., "1875 MHz"),
+            ("Frequency", 60., "60 Hz"),
+            ("Voltage", 1.234, "1.234 V"),
+            ("Temperature", 42.5, "42.5 °C"),
+            ("Energy", 2048., "2048 mWh"),
+            ("Throughput", 1048576., "1 MiB/s"),
+        ] {
+            assert_eq!(monitor_value(kind, value, false).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            monitor_value("Throughput", 1., true).as_deref(),
+            Some("1 MiB/s")
+        );
+        assert_eq!(monitor_value("Fan", 65535., false), None);
+        assert_eq!(monitor_value("Voltage", f64::NAN, false), None);
+    }
+
+    #[test]
+    fn numeric_inventory_applies_exponents_and_rate_units_once() {
+        assert_eq!(numeric_value(5, -3, 12080, 0).as_deref(), Some("12.08 V"));
+        assert_eq!(numeric_value(19, 0, 0, 0).as_deref(), Some("0 RPM"));
+        assert_eq!(numeric_value(61, 0, 1024, 3).as_deref(), Some("1024 B/s"));
+        assert_eq!(numeric_value(3, -1, 750, 0).as_deref(), Some("75 °F"));
+        assert_eq!(numeric_value(7, 0, 65535, 0), None);
+        assert_eq!(numeric_value(2, -100, 1, 0), None);
+    }
 
     #[test]
     fn numeric_sensors_require_units_and_match_component_names() {

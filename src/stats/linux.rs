@@ -29,6 +29,10 @@ fn number(file: impl AsRef<Path>) -> Option<u64> {
     text(file).parse().ok()
 }
 
+pub(super) fn sensor_rows() -> Vec<super::SensorRow> {
+    sensors::inventory(Path::new("/sys/class/hwmon"))
+}
+
 fn pci_model(ids: &str, vendor: &str, device: &str) -> Option<String> {
     let mut lines = ids.lines();
     let prefix = format!("{vendor}  ");

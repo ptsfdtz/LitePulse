@@ -5,6 +5,8 @@ mod windows;
 use self::windows as platform;
 #[cfg(windows)]
 pub(crate) use self::windows::fans;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use self::windows::probe;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

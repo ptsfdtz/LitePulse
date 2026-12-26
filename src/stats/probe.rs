@@ -1,0 +1,581 @@
+//! Windows x64. The primary widget starts the sensor worker by default.
+//! Only the worker requests elevation, and the widget receives readings only.
+use super::{
+    Readings, fans,
+    sensors::{Scan, Source},
+};
+use crate::tr;
+use crate::{stats::SensorRow, wide};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr::{null, null_mut},
+    sync::{LazyLock, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::System::Com::CoCreateGuid;
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
+    System::{Pipes::*, Registry::*, Threading::*},
+    UI::Shell::*,
+};
+
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/LitePulse.Sensors.exe"));
+const FRAME_LIMIT: usize = 196608;
+const MAX_AGE: Duration = Duration::from_secs(3);
+
+struct Frame {
+    at: Instant,
+    readings: Readings,
+    rows: Vec<SensorRow>,
+    fans: Vec<fans::Channel>,
+}
+
+fn parse(frame: &str) -> Option<Frame> {
+    let mut scan = Scan::default();
+    let mut rows = Vec::new();
+    let mut fans = Vec::new();
+    let mut ppt: Option<f32> = None;
+    for line in frame.split('|').take(512) {
+        let mut fields = line.split('\t');
+        let source = match fields.next()? {
+            "CPU" => Source::Cpu,
+            "Board" => Source::Board,
+            _ => return None,
+        };
+        let (device, id, kind, name, raw) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        if fields.next().is_some()
+            || [device, id, name]
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 512 || s.chars().any(char::is_control))
+        {
+            return None;
+        }
+        let value = raw.parse::<f32>().ok()?;
+        let label = name.trim().to_ascii_lowercase();
+        let rendered = match kind {
+            "Temperature" if value > 0. && value <= 150. => {
+                scan.record(source, kind, &label, value);
+                format!("{value:.1} °C")
+            }
+            "Power" if source == Source::Cpu && value > 0. && value <= 5000. => {
+                // LHM labels Intel package watts "CPU Package" and AMD "Package".
+                // CPU PPT is a fallback. Exclude PPT limits and individual cores.
+                match label.as_str() {
+                    "cpu package" | "package" => scan.record(source, kind, &label, value),
+                    "cpu ppt" => ppt = Some(ppt.unwrap_or(value).max(value)),
+                    _ => continue,
+                }
+                format!("{value:.1} W")
+            }
+            "Fan" if (0.0..65535.).contains(&value) => {
+                // Resolve manual assignments before automatic label matching.
+                fans.push(fans::Channel {
+                    id: id.into(),
+                    source,
+                    label,
+                    rpm: value,
+                });
+                format!("{value:.0} RPM")
+            }
+            _ => continue,
+        };
+        rows.push(SensorRow {
+            device: format!("{}{device}", builtin_prefix()),
+            label: name.into(),
+            value: rendered,
+            fan_id: (kind == "Fan").then(|| id.to_owned()),
+        });
+    }
+    let mut readings = scan.finish();
+    readings.cpu_power = readings.cpu_power.or(ppt);
+    (!rows.is_empty()).then(|| Frame {
+        at: Instant::now(),
+        readings,
+        rows,
+        fans,
+    })
+}
+
+pub(crate) fn builtin_prefix() -> &'static str {
+    tr("内置 · ", "Built-in · ")
+}
+
+enum Session {
+    Waiting,
+    Live(Frame),
+    Failed(&'static str),
+}
+static SESSION: Mutex<Session> = Mutex::new(Session::Waiting);
+static PAWN: LazyLock<bool> = LazyLock::new(|| unsafe {
+    let mut key = null_mut();
+    let path = wide(r"SYSTEM\CurrentControlSet\Services\PawnIO");
+    if RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        path.as_ptr(),
+        0,
+        KEY_QUERY_VALUE,
+        &mut key,
+    ) != 0
+    {
+        return false;
+    }
+    RegCloseKey(key);
+    true
+});
+
+impl Session {
+    // Rendering the settings button should not clone or sort the channel list.
+    fn multiple_fans(&self) -> bool {
+        matches!(self, Self::Live(frame)
+            if frame.at.elapsed() < MAX_AGE
+                && frame.fans.windows(2).any(|pair| pair[0].id != pair[1].id))
+    }
+}
+
+pub(crate) fn has_multiple_fans() -> bool {
+    SESSION.lock().unwrap().multiple_fans()
+}
+
+pub(crate) fn error() -> Option<&'static str> {
+    match &*SESSION.lock().unwrap() {
+        Session::Failed(message) => Some(message),
+        _ => None,
+    }
+}
+
+// Settings does not request the full sensor inventory. Reuse only the
+// live built-in fan rows, including stopped fans, with stable selection IDs.
+fn fan_rows(session: &Session) -> Vec<SensorRow> {
+    let Session::Live(frame) = session else {
+        return Vec::new();
+    };
+    if frame.at.elapsed() >= MAX_AGE {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = frame
+        .rows
+        .iter()
+        .filter(|row| row.fan_id.is_some())
+        .cloned()
+        .collect();
+    rows.sort_by(|a, b| a.fan_id.cmp(&b.fan_id));
+    rows.dedup_by(|a, b| a.fan_id == b.fan_id);
+    rows
+}
+
+pub(crate) fn fan_channels() -> Vec<SensorRow> {
+    fan_rows(&SESSION.lock().unwrap())
+}
+
+// If no case header was resolved, retain access to the raw active speeds.
+pub(crate) fn board_fans() -> Option<String> {
+    let state = SESSION.lock().unwrap();
+    let Session::Live(frame) = &*state else {
+        return None;
+    };
+    if frame.at.elapsed() >= MAX_AGE {
+        return None;
+    }
+    let mut active = frame
+        .fans
+        .iter()
+        .filter(|fan| fan.source == Source::Board && fan.rpm > 0.);
+    let first = active.next()?.rpm;
+    Some(match active.next() {
+        None => format!("{first:.0} RPM"),
+        Some(second) => match active.count() {
+            0 => format!("{first:.0} / {:.0} RPM", second.rpm),
+            more => format!("{} {}", more + 2, tr("路运转", "fans running")),
+        },
+    })
+}
+
+// Called once, by the primary widget after it acquires the instance lock.
+pub(crate) fn start_on_launch() {
+    thread::spawn(|| {
+        let message = match stream(false) {
+            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => tr(
+                "本次未授权 CPU / 主板采集",
+                "CPU and board sensor access denied",
+            ),
+            _ if *PAWN => tr(
+                "PawnIO 未返回读数，请检查驱动和权限",
+                "No PawnIO data. Check driver and permissions.",
+            ),
+            _ => tr(
+                "HAWK 未返回读数，请检查硬件和权限",
+                "No HAWK data. Check hardware and permissions.",
+            ),
+        };
+        *SESSION.lock().unwrap() = Session::Failed(message);
+    });
+}
+
+pub(super) fn supplement(readings: &mut Readings, rows: Option<&mut Vec<SensorRow>>) {
+    let state = SESSION.lock().unwrap();
+    if let Session::Live(f) = &*state
+        && f.at.elapsed() < MAX_AGE
+    {
+        readings.supplement(f.readings);
+        fans::apply(readings, &f.fans);
+        if let Some(rows) = rows {
+            rows.extend_from_slice(&f.rows);
+        }
+    }
+}
+
+fn guid() -> io::Result<String> {
+    let id = unsafe { CoCreateGuid() }.map_err(io::Error::other)?;
+    Ok(format!("{:032x}", id.to_u128()))
+}
+
+fn server(id: &str) -> io::Result<File> {
+    let name = wide(&format!(r"\\.\pipe\LitePulse-{id}"));
+    let h = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            FRAME_LIMIT as u32,
+            0,
+            null(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+
+fn launch(id: &str) -> io::Result<OwnedHandle> {
+    // Ask Windows to elevate this exact LitePulse executable, never a file
+    // extracted into a user-writable directory. No startup task or service.
+    let exe: Vec<u16> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mode = if *PAWN { "pawnio" } else { "hawk" };
+    let args = wide(&format!("--sensor-worker {mode} {id}"));
+    let verb = wide("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: args.as_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
+}
+
+fn stream(check: bool) -> io::Result<()> {
+    let id = guid()?;
+    let mut pipe = server(&id)?;
+    let process = launch(&id)?;
+    let result = receive(&mut pipe, &process, check);
+    // Closing the only reader makes the probe leave its sampling loop and
+    // dispose the hardware session, including on widget termination.
+    drop(pipe);
+    let handle = process.as_raw_handle();
+    if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+        if check {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Sensor worker is still shutting down",
+            ));
+        }
+        unsafe { WaitForSingleObject(handle, INFINITE) };
+    }
+    let frames = result?;
+    if check {
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if frames != 3 || code != 0 {
+            return Err(io::Error::other(format!(
+                "Received {frames}/3 samples. Worker status: {code}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn receive(pipe: &mut File, process: &OwnedHandle, check: bool) -> io::Result<usize> {
+    let mut pending = Vec::new();
+    let mut last = Instant::now();
+    let mut chunk = [0; 8192];
+    // A named pipe server is already listening at creation. PIPE_NOWAIT
+    // bounds the wait even when the worker fails before connecting.
+    let mut frames = 0;
+    'session: loop {
+        if last.elapsed().as_secs() >= 15 {
+            break;
+        }
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 150) } != WAIT_TIMEOUT {
+            break;
+        }
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_NO_DATA | ERROR_PIPE_LISTENING)
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            pending.extend_from_slice(&chunk[..n]);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let text = std::str::from_utf8(&pending[..end])
+                    .unwrap_or("")
+                    .trim_end_matches('\r');
+                if let Some(f) = parse(text) {
+                    if check {
+                        let mut resolved = f.readings;
+                        fans::apply(&mut resolved, &f.fans);
+                        for row in &f.rows {
+                            println!("{}\t{}\t{}", row.device, row.label, row.value);
+                        }
+                        if !f.fans.is_empty() {
+                            println!(
+                                "Resolved RPM: CPU {:?}, case {:?}",
+                                resolved.cpu_fan, resolved.system_fan
+                            );
+                        }
+                        frames += 1;
+                        if frames == 3 {
+                            break 'session;
+                        }
+                    } else {
+                        *SESSION.lock().unwrap() = Session::Live(f);
+                    }
+                    last = Instant::now();
+                }
+                pending.drain(..=end);
+            }
+            if pending.len() > FRAME_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    Ok(frames)
+}
+
+fn run_helper(base: &Path, mode: &str, id: &str) -> io::Result<i32> {
+    // Use a fresh directory under an administrator-controlled parent. The
+    // CLR must never resolve an adjacent untrusted DLL or application config.
+    let dir = base.join(format!("LitePulse-{}", guid()?));
+    fs::create_dir(&dir)?;
+    let exe = dir.join("LitePulse.Sensors.exe");
+    let result = (|| {
+        fs::write(&exe, HELPER)?;
+        let status = Command::new(&exe)
+            .args([mode, id])
+            .current_dir(&dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        Ok(status.code().unwrap_or(1))
+    })();
+    let _ = fs::remove_file(exe);
+    let _ = fs::remove_dir(dir);
+    result
+}
+
+pub(crate) fn worker_entry() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next()?.to_str()? {
+        "--sensor-notices" => {
+            print!("{}", include_str!("../../windows-sensors/NOTICES.txt"));
+            return Some(0);
+        }
+        "--check-pawnio" if args.next().is_none() => {
+            if !*PAWN {
+                eprintln!("PawnIO is not installed.");
+                return Some(1);
+            }
+            if let Err(e) = stream(true) {
+                eprintln!("LitePulse: {e}");
+                return Some(1);
+            }
+            return Some(0);
+        }
+        "--sensor-worker" => (),
+        _ => return None,
+    }
+    let mode = args.next().unwrap_or_default();
+    let id = args.next().unwrap_or_default();
+    let (Some(mode @ ("pawnio" | "hawk")), Some(id)) = (mode.to_str(), id.to_str()) else {
+        return Some(2);
+    };
+    if args.next().is_some()
+        || id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || unsafe { IsUserAnAdmin() } == 0
+    {
+        return Some(2);
+    }
+    let mut path = [0u16; 260];
+    if unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_PROGRAM_FILES as i32,
+            null_mut(),
+            0,
+            path.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Some(1);
+    }
+    let n = path.iter().position(|&x| x == 0).unwrap_or(path.len());
+    let base = PathBuf::from(OsString::from_wide(&path[..n]));
+    if !base.is_absolute() {
+        return Some(1);
+    }
+    Some(run_helper(&base, mode, id).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_list_only_fresh_unique_channels_and_keep_stopped_fans() {
+        let frame = parse(concat!(
+            "Board\tIO\t/temperature/0\tTemperature\tSystem\t36|",
+            "Board\tIO\t/fan/1\tFan\tFan #2\t1255|",
+            "Board\tIO\t/fan/0\tFan\tFan #1\t0|",
+            "Board\tIO\t/fan/1\tFan\tFan #2\t1255"
+        ))
+        .unwrap();
+        let mut session = Session::Live(frame);
+        assert!(session.multiple_fans());
+        let rows = fan_rows(&session);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].value, "0 RPM");
+        assert_eq!(rows[1].label, "Fan #2");
+        assert_eq!(rows[1].value, "1255 RPM");
+        if let Session::Live(frame) = &mut session {
+            frame.at -= MAX_AGE;
+        }
+        assert!(fan_rows(&session).is_empty());
+        assert!(!session.multiple_fans());
+        assert!(fan_rows(&Session::Waiting).is_empty());
+    }
+
+    #[test]
+    fn duplicate_channels_do_not_offer_multi_fan_configuration() {
+        let frame = parse(concat!(
+            "Board\tIO\t/fan/0\tFan\tFan #1\t900|",
+            "Board\tIO\t/fan/0\tFan\tFan #1\t901"
+        ))
+        .unwrap();
+        assert!(!Session::Live(frame).multiple_fans());
+    }
+
+    #[test]
+    fn reads_package_system_and_fans_without_guessing_header_numbers() {
+        let f = parse(concat!(
+            "CPU\tRyzen\t/amdcpu/0/temperature/0\tTemperature\tCore (Tctl/Tdie)\t44.5|",
+            "Board\tNuvoton\t/lpc/0/temperature/2\tTemperature\tSystem\t33|",
+            "Board\tNuvoton\t/lpc/0/temperature/3\tTemperature\tAUX 0\t86.5|",
+            "Board\tNuvoton\t/lpc/0/temperature/4\tTemperature\tCPU\t36|",
+            "Board\tNuvoton\t/lpc/0/fan/2\tFan\tFan #3\t901|",
+            "Board\tNuvoton\t/lpc/0/fan/0\tFan\tCPU Fan\t0"
+        ))
+        .unwrap();
+        assert_eq!(f.readings.cpu_temp, Some(44.5));
+        assert_eq!(f.readings.system_temp, Some(33.));
+        assert_eq!(f.fans.len(), 2);
+        assert_eq!(f.fans[1].label, "cpu fan");
+        assert_eq!(f.fans[1].rpm, 0.);
+        assert_eq!(f.rows[4].fan_id.as_deref(), Some("/lpc/0/fan/2"));
+        assert!(parse("CPU\tCPU\t/id\tTemperature\tCore (Tdie)\t0").is_none());
+        assert!(parse("Board\tIO\t/id\tFan\tFan #1\t65535").is_none());
+        assert!(parse("Board\tIO\t/id\tFan\tFan #1\tNaN").is_none());
+        assert!(parse("bad").is_none());
+    }
+
+    #[test]
+    fn package_power_beats_ppt_and_only_supplements_existing_watts() {
+        let ppt = "CPU\tRyzen\t/amdcpu/0/power/5\tPower\tCPU PPT\t45.25";
+        let package = "CPU\tRyzen\t/amdcpu/0/power/0\tPower\tPackage\t38.5";
+        assert_eq!(parse(ppt).unwrap().readings.cpu_power, Some(45.25));
+        for frame in [format!("{ppt}|{package}"), format!("{package}|{ppt}")] {
+            let f = parse(&frame).unwrap();
+            assert_eq!(f.readings.cpu_power, Some(38.5));
+            let mut prior = Readings {
+                cpu_power: Some(42.),
+                ..Default::default()
+            };
+            prior.supplement(f.readings);
+            assert_eq!(prior.cpu_power, Some(42.));
+        }
+        let intel = parse("CPU\tIntel\t/id\tPower\tCPU Package\t15").unwrap();
+        assert_eq!(intel.rows[0].value, "15.0 W");
+        assert_eq!(intel.readings.cpu_power, Some(15.));
+        for name in ["CPU PPT Limit", "Core #1 (SMU)", "CPU Cores", "GPU PPT"] {
+            assert!(parse(&format!("CPU\tCPU\t/id\tPower\t{name}\t75")).is_none());
+        }
+        for raw in ["NaN", "inf", "0", "-1", "5001"] {
+            assert!(parse(&format!("CPU\tCPU\t/id\tPower\tPackage\t{raw}")).is_none());
+        }
+        assert!(parse("Board\tIO\t/id\tPower\tPackage\t80").is_none());
+    }
+
+    #[test]
+    fn packed_helper_can_load_and_connect_without_elevation() {
+        let id = guid().unwrap();
+        let mut pipe = server(&id).unwrap();
+        let job = thread::spawn(move || run_helper(&std::env::temp_dir(), "check", &id));
+        let mut buf = [0; 32];
+        let mut reply = vec![];
+        for _ in 0..200 {
+            if let Ok(n) = pipe.read(&mut buf)
+                && n > 0
+            {
+                reply.extend_from_slice(&buf[..n]);
+                if reply.ends_with(b"\n") {
+                    break;
+                }
+            }
+            if job.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(job.join().unwrap().unwrap(), 0);
+        assert_eq!(reply, b"READY\r\n");
+    }
+}

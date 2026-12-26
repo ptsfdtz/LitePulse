@@ -24,6 +24,9 @@ mod igcl;
 mod pdh;
 #[path = "performance.rs"]
 mod performance;
+#[cfg(target_arch = "x86_64")]
+#[path = "probe.rs"]
+pub(crate) mod probe;
 #[path = "sensors.rs"]
 mod sensors;
 #[path = "storage.rs"]
@@ -424,6 +427,8 @@ fn additional(
     if inventory || extra.cpu_temp.is_none() || extra.cpu_power.is_none() {
         extra.supplement(coretemp::sample(inventory.then_some(&mut rows)));
     }
+    #[cfg(target_arch = "x86_64")]
+    probe::supplement(&mut extra, inventory.then_some(&mut rows));
     if inventory {
         rows.sort_by_key(|row| {
             ![" °C", " °F", " RPM", " ℃"]

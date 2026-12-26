@@ -436,6 +436,10 @@ impl Widget {
     }
 }
 fn main() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(code) = probe::worker_entry() {
+        std::process::exit(code);
+    }
     let test = std::env::args().any(|a| a == "--check");
     #[cfg(unix)]
     let _lock = if test {
@@ -469,6 +473,10 @@ fn main() {
                     PostMessageW(hw, REVEAL, 0, 0);
                 }
                 return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if !lock.is_null() {
+                probe::start_on_launch();
             }
         }
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(

@@ -4,6 +4,7 @@ mod design;
 mod desktop;
 mod i18n;
 mod modules;
+mod smart;
 mod stats;
 use desktop::*;
 use gpui::{
@@ -390,7 +391,7 @@ impl Widget {
         #[cfg(windows)]
         stats::watch_frames(!d.test);
         let inventory = details && self.dashboard_view == Dashboard::Sensors;
-        match self.stats.poll(details, sensors, inventory) {
+        match self.stats.poll(details, sensors, inventory, false) {
             StatsUpdate::Sample => {
                 self.history.record(&self.stats);
                 self.previous = previous;

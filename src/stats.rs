@@ -209,6 +209,7 @@ impl<K: Eq + std::hash::Hash> ByteRates<K> {
 
 #[derive(Default, Debug)]
 pub struct Sample {
+    pub(crate) activity: Option<crate::smart::Activity>,
     pub cpu: Option<f32>,
     pub mhz: Option<f32>,
     pub fps: Option<f32>,
@@ -308,7 +309,7 @@ pub struct Stats {
     pub bios: String,
     pub ram: String,
     pub cores: String,
-    worker: Worker<(bool, bool), Sample>,
+    worker: Worker<(bool, bool, bool), Sample>,
     sensors: Option<SensorWorker>,
     extra: Option<SensorReport>,
     inventory: bool,
@@ -340,7 +341,11 @@ impl Stats {
             bios,
             ram,
             cores,
-            worker: Worker::new(Sampler::new, Sampler::sample),
+            worker: Worker::new(Sampler::new, |sampler, (details, sensors, smart)| {
+                let mut data = sampler.sample((details, sensors));
+                data.activity = smart.then(crate::smart::Activity::read);
+                data
+            }),
             sensors: None,
             extra: None,
             inventory: false,
@@ -356,7 +361,13 @@ impl Stats {
             .map_or(&[], |s| &s.rows)
     }
 
-    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> StatsUpdate {
+    pub fn poll(
+        &mut self,
+        details: bool,
+        sensors_needed: bool,
+        inventory: bool,
+        smart: bool,
+    ) -> StatsUpdate {
         let now = Instant::now();
         let sensors_needed = details || sensors_needed;
         if now >= self.next
@@ -364,7 +375,10 @@ impl Stats {
             || (sensors_needed && !self.sensors_needed)
             || (inventory && !self.inventory)
         {
-            let _ = self.worker.requests.try_send((details, sensors_needed));
+            let _ = self
+                .worker
+                .requests
+                .try_send((details, sensors_needed, smart));
             if (cfg!(windows) && sensors_needed) || inventory {
                 let sensors = self.sensors.get_or_insert_with(platform::sensor_worker);
                 let _ = sensors
@@ -393,6 +407,16 @@ impl Stats {
                 StatsUpdate::Idle
             };
         };
+        // Some desktops focus the settings popup. Keep the previous app
+        // available for rule editing until another application gets focus.
+        if !smart {
+            data.activity = None;
+        } else if let Some(activity) = &mut data.activity
+            && activity.own_window
+            && let Some(previous) = self.data.activity.take()
+        {
+            activity.app = previous.app;
+        }
         if sensors_needed
             && let Some(extra) = &self.extra
             && extra.at.elapsed() < Duration::from_secs(3)

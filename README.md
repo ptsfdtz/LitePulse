@@ -4,7 +4,9 @@ LitePulse 是用 Rust 和 GPUI 编写的桌面性能悬浮窗，支持 Windows�
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/ptsfdtz/LitePulse/releases) 选择对应的系统和架构。旧版发布可能只提供 [Windows x64 程序](https://github.com/ptsfdtz/LitePulse/releases/latest/download/LitePulse.exe)。尚无对应压缩包时可从源码编译。
+LitePulse 每次启动时自动读取系统首选语言。中文环境显示简体中文，其他语言或无法识别时显示英文。更改系统语言后，完全退出并重新启动 LitePulse 即可生效。
+
+从 [最新正式版](https://github.com/ptsfdtz/LitePulse/releases/latest) 选择对应的系统和架构，或直接下载 [Windows x64 程序](https://github.com/ptsfdtz/LitePulse/releases/latest/download/LitePulse.exe)。Windows 用户可以在文件的「属性 → 详细信息」中核对版本号。
 
 | 系统 | 发布文件 | 配置文件 |
 | --- | --- | --- |
@@ -17,6 +19,26 @@ LitePulse 是用 Rust 和 GPUI 编写的桌面性能悬浮窗，支持 Windows�
 
 LitePulse 目前需要手动更新。在设置中退出程序，保留配置文件，替换可执行文件并重新启动。跨主版本升级前，建议备份程序和配置并阅读迁移说明。
 
+### Windows x64 的 CPU 温度、主板和风扇
+
+直接双击 `LitePulse.exe` 或执行 `cargo run` 即可。Windows x64 默认启动内置传感器采集，请核对并确认 Windows 管理员提示。无需命令行参数，也无需另装监控软件。若托盘里已有 LitePulse，再次启动只会唤起原窗口。更新程序前请先退出原实例。
+
+- 主窗口保持原有权限。内置组件每秒读取 CPU 温度、封装功耗、主板温度和风扇转速。取消 Windows 授权只跳过本次内置采集，其他监控继续运行。下次启动会再次请求授权。
+- 采集器优先使用已有的 PawnIO 驱动。没有 PawnIO 时，授权后会尝试临时加载内置 HAWK 驱动。系统策略不允许或硬件未提供读数时，该项会显示「—」。采集器会在系统 Program Files 下创建独立临时目录，退出时清理。HAWK 由采集库在最后一个使用者关闭时尝试卸载和清理。
+- 风扇优先使用手动选择和传感器提供的明确名称。对于华硕 TUF GAMING B550M-PLUS (WI-FI) 搭配 Nuvoton NCT6798D，仅有编号时按[芯片通道顺序](https://cgit.freebsd.org/src/commit/?id=9c650fb537d53ec396fc8537b2de403553ae3d02)将 `Fan #2` 用作 CPU 风扇、`Fan #1` 用作机箱风扇。实际接线可能不同。停转或未接线都可能报告 0 RPM。
+- 内置采集器检测到多路风扇时，进入 **设置**，点击「功能开关」右侧的 **风扇配置** 按钮打开详情页。对照通道名称和实时转速，点击该行的「CPU 风扇」或「机箱风扇」即可指定用途。再次点击已选用途可取消单项绑定，点击「恢复自动」可清除全部绑定。点击「返回设置」退出详情页。选择保存在 `%LOCALAPPDATA%\MixMeter\fans.ini`，只影响读数显示，不改变风扇转速。
+- 已经运行 [ESP32 Hardware Monitor](https://github.com/ptsfdtz/esp32-Hardware-Monitor) 的电脑还可以复用其 CPU 温度。仅在其他来源都缺失时读取本机 `%ProgramData%\ESP32HardwareMonitor\temperature.txt` 中 35 秒以内的有效读数，LitePulse 不启动该助手。
+
+### Windows 游戏帧率和帧时间
+
+悬浮窗显示时，LitePulse 默认采集前台应用帧率。将持续渲染的游戏保持在前台，等待约 2–3 秒。可在概览查看 FPS，也可以在悬浮条添加「游戏帧率」「帧时间」。在「传感器」页首行可以查看帧率来源或缺失原因。无需另装 RTSS。
+
+LitePulse 通过 Windows ETW 读取 DXGI 和 Direct3D 9 Present 事件。它同时跟踪前台进程及其匹配的 Chromium、Electron 或 WebView2 GPU 子进程，按进程和交换链分别计数，显示最活跃的一条交换链最近一秒的成功提交帧率及平均帧间隔。传感器页会显示实际来源和 PID。应用的多个窗口共享 GPU 子进程时，读数可能来自同一应用的其他窗口。
+
+LitePulse 不注入游戏、录屏或保存跟踪文件。已运行 RTSS 且有前台应用的新鲜读数时优先沿用该数据。隐藏悬浮窗或退出程序后，内置跟踪会停止。
+
+静态桌面、后台游戏、由其他进程渲染的窗口及未产生上述事件的 Vulkan / OpenGL 游戏可能显示「—」。显示器的 Hz 单独显示。若页面提示跟踪权限不足，当前账户需要具备 [Windows ETW 会话控制权限](https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew)。CPU / 主板的授权仅供独立采集器使用。
+
 ## 编译和运行
 
 使用最新的 Rust stable 工具链，在项目根目录运行以下命令。首次构建需要下载依赖，之后可以加 `--offline`。
@@ -24,6 +46,8 @@ LitePulse 目前需要手动更新。在设置中退出程序，保留配置文�
 ### Windows
 
 安装 MSVC 工具链、Visual Studio 2022 Build Tools 的 C++ 桌面开发组件和 Windows SDK。
+
+Windows x64 原生构建使用 Windows PowerShell 和 .NET Framework 4.7.2 或更高版本自带的 C# 编译器。首次构建从 NuGet 下载 [固定版本的依赖](windows-sensors/packages.lock)，校验包与 DLL 的 SHA-256 后将组件嵌入 EXE。无需额外安装 .NET SDK。默认缓存位于 `%LOCALAPPDATA%\LitePulse\build\nuget`，可用 `LITEPULSE_SENSOR_CACHE` 覆盖。完全离线重建时请提前缓存所需依赖，同时设置 `$env:CARGO_NET_OFFLINE = "true"`。
 
 ```powershell
 cargo build --release --locked
@@ -57,16 +81,46 @@ cargo build --release --locked
 - `cargo test --locked` 运行当前平台的单元测试。
 - `cargo test --locked stats::tests::live_sample -- --ignored --nocapture` 连续采样并输出本机读数，适合检查驱动、显卡选择和传感器权限。
 - `cargo run --release --locked -- --check` 打开临时测试窗口，自动展示概览和传感器列表，约 21 秒后退出，不写入个人设置。
+- Windows x64 已有 PawnIO 时，可在 PowerShell 运行 `.\target\release\litepulse.exe --check-pawnio | Out-String`，授权后只检测内置采集器，输出三次读数后退出。此命令不会使用其他监控程序的数据。
+- 内置组件使用 LibreHardwareMonitorLib 0.9.7-pre809 和 BlackSharp.Driver 1.0.1。查看[第三方许可和源码](windows-sensors/NOTICES.txt)，或在 PowerShell 运行 `.\LitePulse.exe --sensor-notices | Out-String`。
 
 ## 操作
 
-- 启动时短暂显示性能概览。单击或右键点击小条可随时打开概览，拖动小条改变位置。开启“悬停展开详情”后也可以悬停查看。
-- 点击概览右上角的齿轮打开设置。在“模块编排”中添加、移除和排序指标，逐项选择数字、圆环、分段或曲线。在“外观与行为”中调整胶囊排列和不透明度。
-- 所有修改即时应用并自动保存到同一套布局。从旧版升级时沿用上次选中的布局，首次保存前会将原有的多套配置备份到同目录的 `position.legacy.ini`。
-- 在概览中点击“传感器”，可按设备、传感器名称和当前值查看读数，使用底部箭头翻页。只有打开列表时才采集扩展数据。名称不明确的通道保留原始标签，方便区分主板上的风扇、泵和其他传感器。
-- 在磁盘区域翻页查看各盘符或挂载点。在进程列表点击 CPU 或内存列标题切换排序。进程 CPU 百分比以全部逻辑处理器为基准。
-- Windows 支持托盘、隐藏和鼠标穿透。点击托盘图标打开概览，左键点击还会解除小条的鼠标穿透。Linux 和 macOS 请从设置的“外观与行为”退出。
+- 手动启动时短暂显示性能概览。左键单击悬浮条打开详情，右键单击直接进入「设置」页。按住左键拖动可调整悬浮条位置。开启“悬停展开详情”后也可以悬停查看。
+- Windows 下将悬浮条拖近屏幕边缘会自动吸附。贴左侧或右侧后，继续向边缘拖动，模块会按原顺序逐步换行，最窄可排成一列。高度不足时会保留足够的列数，确保所有指标都能显示。往回拖可逐步展开，松手会记住位置和列数。贴顶部或底部时保留横排。整个过程保持设置的字号和间距。
+- Windows 下可在设置的 **功能开关 → 开机自启动** 中开启或关闭当前用户的登录启动项，默认关闭。自动启动时只显示悬浮条，Windows x64 内置传感器采集仍会请求管理员授权。移动程序后，请在新位置重新开启自启动。
+- 点击概览右上角的齿轮，在“排版”中添加或移除指标，逐项选择数字、圆环、分段或曲线。切换样式时，旁边的模块会平滑移动。
+- 在 **设置 → 悬浮条外观** 调整胶囊排列、不透明度、字母大小和模块间距。字母大小可调 12–20 px，默认 15 px。模块间距可调 4–24 px，默认 6 px。两项都按屏幕缩放比例显示，宽度不足时自动换行。
+- 各模块使用固定列宽，标签和数值栏整体居中。标签位置固定，读数向右对齐。位数变化、单位切换或暂时没有读数时，标签、图形和分隔线都不会左右移动。磁盘读取和写入用 **R** 和 **W** 标识。
+- **文字配色** 默认选「自动」。关闭底板时，Windows 会在悬浮条停稳后，按模块调整文字和图形的明暗。它只在本机读取每行上下留白中的两条单像素线，不保存画面。开启底板或手动选择「浅色字」「深色字」即可停止取色。Linux 和 macOS 在无底板时跟随系统明暗外观。
+- **显示底板** 为整条悬浮条加上圆角外框。「自动」和「浅色字」搭配深色底板，「深色字」搭配浅色底板。底板左右各留 10 px，上下各留 4 px，随屏幕缩放，模块间距保持不变。关闭后外框、底色和额外留白一起消失。
+- 底板按所选不透明度显示。为方便在浅色窗口或复杂壁纸上看清读数，文字、圆环、分段和曲线保留至少 85% 的不透明度，在底板较淡或关闭时加上细描边。
+- 在“已选模块”列表中用滚轮上下浏览。按住模块名称或右侧的六点手柄拖动排序，靠近列表上沿或下沿时会自动滚动。松开鼠标即可保存顺序，拖到列表外松开可取消。
+- 修改即时应用并自动保存。升级时沿用上次选中的布局作为手动布局，首次保存前会将旧版的多套配置备份到同目录的 `position.legacy.ini`。
+- 在概览中点击“传感器”或“进程”，使用滚轮上下浏览，刷新时保留滚动位置。传感器列表显示设备、通道名称和当前值。逻辑处理器明细等扩展数据只在打开列表时采集。
+- 在磁盘区域翻页查看各盘符或挂载点。在进程列表点击 CPU 或内存列标题切换排序，列表自动回到顶部。进程 CPU 百分比以全部逻辑处理器为基准。
+- Windows 下，**左键单击托盘图标**可隐藏或恢复悬浮条，保留原位置和鼠标穿透设置。悬浮条显示时，将鼠标停在托盘图标上可查看 CPU、内存和 GPU 占用率。
+- **右键单击托盘图标**可打开快捷菜单，查看概览、打开设置或退出 LitePulse。带勾的选项表示已开启。即使悬浮条已隐藏，也能直接切换鼠标穿透、悬停展开详情和智能模式。Linux 和 macOS 请从“设置”页退出。
 - X11 下的置顶和移动效果取决于窗口管理器。Wayland 下的位置与层级由合成器决定，无法保证绝对坐标恢复、顶部居中或始终置顶。
+
+## 智能模式
+
+右键单击悬浮条，在 **设置 → 功能开关** 开启 **智能模式**。默认关闭。点击旁边的 **场景配置**，可以查看当前场景，选择任意一套布局预览和编辑。每个场景分别保存模块、排序、显示样式和胶囊排列。编辑期间固定显示所选布局，离开后恢复自动切换。关闭智能模式会恢复原有手动布局，保留已经编辑过的场景。
+
+| 场景 | 默认显示的指标 |
+| --- | --- |
+| 日常办公 | CPU、内存、下载和上传速度 |
+| 游戏 | Windows 帧率和帧时间、GPU、显存、GPU 和 CPU 温度。其他平台以 CPU 占用替代帧率和帧时间 |
+| 开发 | CPU、内存、CPU 温度、磁盘读取（R）和写入（W） |
+| 创作 | CPU、GPU、内存、显存、GPU 功耗和温度 |
+| 下载 | 下载、上传速度、磁盘写入（W）和读取（R） |
+| 空闲 | CPU 和内存 |
+
+识别在本机进行，结合可用的前台程序信息、全屏状态、帧率、负载、网络速率和空闲时间。每秒左右判断一次，短暂切窗或一次流量突增不会立即切换。退出游戏通常需要连续约 6 秒的其他场景信号。低负载且约 3 分钟无输入时可进入空闲。识别不确定时沿用日常办公。切换过程中保留悬浮条，模块在各自的行内过渡。
+
+如果识别有误，在目标应用处于前台时打开 **场景配置 → 应用规则**，核对程序名后指定场景。规则按可执行文件名匹配，优先于自动判断。选回 **自动识别**，或进入 **管理规则** 取消已有规则。自定义布局和应用规则随设置保存到 `position.ini`。场景识别不使用窗口标题或屏幕内容，也不保存活动记录。
+
+Windows 使用前台窗口和现有帧率采样。X11 依赖窗口管理器提供的活动窗口和进程信息，macOS 使用前台应用和系统空闲时间。原生 Wayland 下无法通用地获取前台应用和全局空闲时间，仅使用可用的系统指标，应用规则和部分场景识别受限。
 
 ## 选择显卡
 
@@ -97,9 +151,10 @@ LITEPULSE_GPU=Radeon ./target/release/litepulse
 - 下载和上传按网络接口计算增量。Linux 读取有对应设备的接口，macOS 读取 `en*` 和 `pdp_ip*`，避免重复计入回环和 VPN 流量。新接入的设备需两次采样后才有速率。
 - “—” 表示设备、驱动、权限或当前采样不足以提供可靠数据。集显通常没有独立风扇。风扇停转并有反馈时显示 `0 RPM`，控制百分比不会换算成转速。CPU 封装功耗可能包含集显功耗，不能直接相加。
 - Windows 的“传感器”列表包括各逻辑处理器的实时频率和占用率，以及可用的 RAPL 功耗计数器。Linux 还会读取 hwmon 的温度、转速、电压和电流等通道，macOS 会列出系统提供的温度传感器。
-- Windows 支持读取正在运行的 HWiNFO、Core Temp、LibreHardwareMonitor 和 OpenHardwareMonitor，以及提供 IPMI 或 Dell DCIM 数值传感器的 WMI 服务。LitePulse 不会自动安装驱动。HWiNFO 需在“设置 → 常规/用户界面”中启用 **Shared Memory Support**，保持传感器运行。免费版可能需要定期重新勾选。WMI 硬件列表约每 30 秒重新检测一次。
+- Windows 上的 AMD 显卡通过 ADL 读取功耗，优先使用整卡功耗，缺失时使用 GPU 芯片功耗。后者不代表完整显卡的用电量。同一张卡的多个显示控制器按物理适配器 ID 识别。
+- Windows 还支持读取已运行的 HWiNFO、Core Temp、LibreHardwareMonitor 和 OpenHardwareMonitor，以及提供 IPMI 或 Dell DCIM 数值传感器的 WMI 服务。HWiNFO 需在“设置 → 常规/用户界面”中启用 **Shared Memory Support**，保持传感器运行。免费版可能需要定期重新勾选。WMI 硬件列表约每 30 秒重新检测一次。
 - CPU 温度优先使用封装或芯片温度，缺失时尝试核心和主板的 CPU 测温通道。Intel 核显可通过 CPU 下的 GT Cores 获取图形单元温度。固件未标明归属的热区、风扇目标值和控制百分比不会用作 CPU 温度或实际转速。
-- 游戏帧率和帧时间只在 Windows 上读取 RTSS 监控的前台应用。
+- Windows 前台应用的帧率和帧时间可通过内置 DirectX 跟踪或已有的 RTSS 读取，详见上方「Windows 游戏帧率和帧时间」。
 - NVIDIA 监控按需动态加载驱动的 NVML 库。其他显卡无需安装 NVIDIA 软件。Linux 设备名称可借助系统的 `pci.ids` 识别。
 
 ### 实现参考
@@ -115,9 +170,13 @@ LITEPULSE_GPU=Radeon ./target/release/litepulse
 | --- | --- |
 | `src/main.rs`、`src/modules.rs`、`src/design/` | 应用入口、模块、仪表盘和交互 |
 | `src/desktop.rs`、`src/desktop/` | 共用布局和配置，各系统的窗口控制 |
+| `src/smart.rs`、`src/smart/` | 本机场景识别、场景布局和应用规则 |
+| `src/i18n.rs` | 界面语言选择和硬件名称翻译 |
 | `src/stats.rs` | 后台采样、历史曲线、速率计算和显卡选择 |
 | `src/stats/windows.rs`、`gpu.rs`、`pdh.rs`、`performance.rs` | Windows 性能计数器、处理器、磁盘和显卡 |
-| `src/stats/hwinfo.rs`、`sensors.rs`、`coretemp.rs`、`frames.rs` | Windows 可选传感器和 RTSS |
+| `src/stats/hwinfo.rs`、`sensors.rs`、`coretemp.rs` | Windows 可选传感器 |
+| `src/stats/frames.rs`、`present.rs` | Windows 前台应用帧率、帧时间与 RTSS 兼容 |
+| `windows-sensors/`、`src/stats/probe.rs`、`fans.rs`、`esp32.rs` | 内置 CPU 与主板采集、风扇绑定和 ESP32 温度兼容 |
 | `src/stats/igcl.rs`、`adl.rs`、`storage.rs` | Windows 显卡驱动和磁盘温度 |
 | `src/stats/unix.rs`、`linux.rs`、`linux/`、`macos.rs` | Linux 和 macOS 采样 |
 | `src/stats/nvidia.rs` | Windows 和 Linux 共用的 NVML 读数 |
@@ -138,7 +197,9 @@ LitePulse 采用 `主版本号.次版本号.修订号`。**只要更新破坏了
 
 ## 自动构建与发布
 
-仅在推送新的正式版或预发布版标签时，[GitHub Actions](https://github.com/ptsfdtz/LitePulse/actions/workflows/ci.yml) 才会分别在 Windows x64、Linux x64、macOS Apple Silicon 和 macOS Intel 上运行原生测试并构建程序。所有平台构建成功且校验通过后，工作流自动发布到 GitHub Releases。普通分支推送和 PR 不会触发工作流。
+[GitHub Actions](https://github.com/ptsfdtz/LitePulse/actions/workflows/ci.yml) 在 Windows x64、Linux x64、macOS Apple Silicon 和 macOS Intel 上分别运行原生测试并构建程序。维护者可通过 **Run workflow** 手动验证指定分支，只生成构建产物，保留现有的 Latest 版本。普通分支推送和 PR 不会触发工作流。
+
+推送新的正式版或预发布版标签时，工作流会核对标签和 `Cargo.toml` 中的版本号。所有平台构建成功且校验通过后，工作流自动发布到 GitHub Releases。
 
 ### 维护者发布步骤
 

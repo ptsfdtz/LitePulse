@@ -141,7 +141,7 @@ impl Widget {
                     stats::watch_frames(false);
                     std::process::exit(0)
                 }
-                let Ok((resize, ms, repaint)) = this.update(cx, |v, cx| v.pulse(code, cx)) else {
+                let Ok((resize, next, repaint)) = this.update(cx, |v, cx| v.pulse(code, cx)) else {
                     break;
                 };
                 if let Some(open) = resize {
@@ -151,7 +151,7 @@ impl Widget {
                 if repaint || resize.is_some() {
                     invalidate(desk.borrow().hwnd)
                 }
-                Timer::after(Duration::from_millis(ms)).await;
+                next.wait(cx.background_executor()).await;
             }
         })
         .detach();
@@ -159,14 +159,14 @@ impl Widget {
         #[cfg(unix)]
         cx.spawn_in(_window, async move |this, cx| {
             loop {
-                let Ok(ms) = this.update_in(cx, |v, window, cx| {
+                let Ok(next) = this.update_in(cx, |v, window, cx| {
                     v.desk.borrow_mut().observe_window(window, v.extended);
                     let code = take();
                     if code == 99 {
                         cx.quit();
-                        return 100;
+                        return NextPulse::After(100);
                     }
-                    let (resize, ms, repaint) = v.pulse(code, cx);
+                    let (resize, next, repaint) = v.pulse(code, cx);
                     if let Some(open) = resize {
                         let frame = v.desk.borrow_mut().frame(window.display(cx), open);
                         window.request_bounds(frame);
@@ -174,11 +174,11 @@ impl Widget {
                     if repaint || resize.is_some() {
                         window.refresh();
                     }
-                    ms
+                    next
                 }) else {
                     break;
                 };
-                Timer::after(Duration::from_millis(ms)).await;
+                next.wait(cx.background_executor()).await;
             }
         })
         .detach();
@@ -210,7 +210,11 @@ impl Widget {
             delay_until: 0,
         }
     }
-    fn pulse(&mut self, code: i32, cx: &mut gpui::Context<Self>) -> (Option<bool>, u64, bool) {
+    fn pulse(
+        &mut self,
+        code: i32,
+        cx: &mut gpui::Context<Self>,
+    ) -> (Option<bool>, NextPulse, bool) {
         let now = clock();
         let dt = now.saturating_sub(self.tick).min(40);
         self.tick = now;
@@ -302,7 +306,7 @@ impl Widget {
         if !d.show {
             #[cfg(windows)]
             stats::watch_frames(false);
-            return (resize, 160, false);
+            return (resize, NextPulse::After(160), false);
         }
         let p = pointer();
         let in_strip = inside(p, d.strip);
@@ -435,12 +439,12 @@ impl Widget {
         }
         (
             if grabbed() { None } else { resize },
-            if tween {
-                15
+            if tween || code == 24 || (cfg!(windows) && grabbed()) {
+                NextPulse::Frame(self.stats.data.refresh_hz)
             } else if self.extended || self.entered != 0 {
-                48
+                NextPulse::After(48)
             } else {
-                100
+                NextPulse::After(100)
             },
             redraw || tween || old != self.open,
         )

@@ -25,8 +25,33 @@ static LAST:Cell<u64>=const{Cell::new(0)};
 static NEED:Cell<u64>=const{Cell::new(0)};
 }
 pub fn clock() -> u64 {
-    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    // Preserve system uptime for the dashboard, but use a high resolution
+    // monotonic clock between frames instead of a quantized system tick.
+    use std::{sync::OnceLock, time::Instant};
+    static START: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (start, uptime) = START.get_or_init(|| {
+        (Instant::now(), unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        })
+    });
+    uptime + start.elapsed().as_millis() as u64
 }
+
+// Only wait for the compositor while animating, always on a worker. Skip
+// whole refreshes above 120 Hz to keep a steady cadence on fast displays.
+pub(super) async fn next_frame(hz: Option<u32>) {
+    let start = std::time::Instant::now();
+    for _ in 0..hz.unwrap_or(60).div_ceil(120).clamp(1, 4) {
+        if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+            break;
+        }
+    }
+    // A disconnected or sleeping display can return immediately.
+    if start.elapsed() < Duration::from_millis(1) {
+        Timer::after(Duration::from_millis(15)).await;
+    }
+}
+
 pub fn dirty() {
     NEED.set(clock() + 45)
 }

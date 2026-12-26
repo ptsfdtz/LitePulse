@@ -3,6 +3,7 @@ use std::{
     cell::Cell,
     io::Write,
     path::{Path, PathBuf},
+    task::{Poll, Waker},
 };
 
 #[cfg(windows)]
@@ -20,17 +21,63 @@ pub const W: i32 = 810;
 pub const H: i32 = 540;
 pub const GAP: i32 = 5;
 pub const TITLE: &str = "LitePulse · 性能悬浮窗";
+pub const OPEN_SETTINGS: i32 = 22;
+pub const OPEN_DETAILS: i32 = 31;
 thread_local! {
-static CODE:Cell<i32>=const{Cell::new(0)};
+    static CODE: Cell<i32> = const { Cell::new(0) };
+    static REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static WAKE: Cell<Option<Waker>> = const { Cell::new(None) };
 }
 pub fn take() -> i32 {
+    REQUESTED.set(false);
     CODE.replace(0)
 }
 pub fn inside((x, y): (i32, i32), (l, t, w, h): (i32, i32, i32, i32)) -> bool {
     x >= l && x < l + w && y >= t && y < t + h
 }
 pub fn send(code: i32) {
-    CODE.set(code)
+    CODE.set(code);
+    request_frame();
+}
+// Wake a newly started animation without replacing any pending command.
+pub fn request_frame() {
+    REQUESTED.set(true);
+    if let Some(waker) = WAKE.take() {
+        waker.wake();
+    }
+}
+
+pub enum NextPulse {
+    Frame(Option<u32>),
+    After(u64),
+}
+
+impl NextPulse {
+    pub async fn wait(self, executor: &gpui::BackgroundExecutor) {
+        match self {
+            Self::After(ms) => wait_for_input(Timer::after(Duration::from_millis(ms))).await,
+            #[cfg(windows)]
+            Self::Frame(hz) => wait_for_input(executor.spawn(win32::next_frame(hz))).await,
+            #[cfg(unix)]
+            Self::Frame(_) => wait_for_input(executor.timer(Duration::from_millis(15))).await,
+        }
+    }
+}
+
+// Commands and the UI loop run on the same thread. Wake a sleeping loop
+// immediately on input without polling the idle strip any more often.
+async fn wait_for_input(timeout: impl Future) {
+    let mut timer = std::pin::pin!(timeout);
+    std::future::poll_fn(|cx| {
+        if REQUESTED.get() || timer.as_mut().poll(cx).is_ready() {
+            WAKE.set(None);
+            Poll::Ready(())
+        } else {
+            WAKE.set(Some(cx.waker().clone()));
+            Poll::Pending
+        }
+    })
+    .await
 }
 #[cfg(windows)]
 pub(crate) fn config_path() -> PathBuf {
@@ -311,6 +358,57 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_wakes_an_idle_loop_and_preserves_early_commands() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Wake};
+
+        #[derive(Default)]
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut idle = std::pin::pin!(wait_for_input(std::future::pending::<()>()));
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+        send(21);
+        assert!(flag.0.load(Ordering::Relaxed));
+        assert!(idle.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(take(), 21);
+
+        send(30);
+        request_frame();
+        let mut early = std::pin::pin!(wait_for_input(std::future::pending::<()>()));
+        assert!(early.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(take(), 30);
+        assert!(WAKE.take().is_none());
+
+        let mut frame = std::pin::pin!(wait_for_input(std::future::pending::<()>()));
+        assert!(frame.as_mut().poll(&mut cx).is_pending());
+        request_frame();
+        assert!(frame.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(take(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_mode_keeps_startup_out_of_user_preferences() {
+        let mut desk = Desk::from_config(true, "");
+        let original = desk.config();
+        desk.toggle_startup();
+        assert!(desk.startup && !desk.startup_error);
+        desk.toggle_startup();
+        assert!(!desk.startup);
+        assert_eq!(desk.config(), original);
+    }
 
     #[test]
     fn panel_fits_short_displays_and_offset_monitors() {

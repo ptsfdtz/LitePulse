@@ -20,6 +20,7 @@ type Create = unsafe extern "C" fn(Allocate, i32, *mut Context) -> i32;
 type Destroy = unsafe extern "C" fn(Context) -> i32;
 type Count = unsafe extern "C" fn(Context, *mut i32) -> i32;
 type Enumerate = unsafe extern "C" fn(Context, *mut Adapter, i32) -> i32;
+type AdapterId = unsafe extern "C" fn(Context, i32, *mut i32) -> i32;
 type QueryLog = unsafe extern "C" fn(Context, i32, *mut Log) -> i32;
 type Temperature = unsafe extern "C" fn(Context, i32, i32, *mut [i32; 2]) -> i32;
 type Fan = unsafe extern "C" fn(Context, i32, i32, *mut [i32; 4]) -> i32;
@@ -50,7 +51,11 @@ struct Adapter {
     display_index: i32,
 }
 
-fn select(adapters: &[Adapter], (bus, device, function): (u32, u32, u32)) -> Option<i32> {
+fn select(
+    adapters: &[Adapter],
+    (bus, device, function): (u32, u32, u32),
+    adapter_id: impl Fn(i32) -> Option<i32>,
+) -> Option<i32> {
     if bus > 255 || device > 31 || function > 7 {
         return None;
     }
@@ -60,8 +65,18 @@ fn select(adapters: &[Adapter], (bus, device, function): (u32, u32, u32)) -> Opt
             && a.index >= 0
             && (a.bus, a.device, a.function) == (bus as i32, device as i32, function as i32)
     });
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first.index)
+    let first = matches.next()?.index;
+    let mut remaining = matches.peekable();
+    // Windows can enumerate each display controller with a different UDID.
+    // Only collapse duplicate PCI matches if ADL confirms one physical GPU.
+    // The ID is opaque and may be negative. Zero denotes a non-AMD adapter.
+    if remaining.peek().is_some() {
+        let id = adapter_id(first).filter(|&id| id != 0)?;
+        if remaining.any(|a| adapter_id(a.index) != Some(id)) {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 #[repr(C)]
@@ -79,12 +94,24 @@ impl Log {
     fn supplement(&self, sample: &mut GpuSample) {
         const EDGE: usize = 8;
         const FAN_RPM: usize = 14;
+        const ASIC_POWER: usize = 23;
+        const BOARD_POWER: usize = 73;
         if let [1, temp @ 1..=150] = self.sensors[EDGE] {
             sample.temperature.get_or_insert(temp as f32);
         }
         if let [1, rpm @ 0..=65534] = self.sensors[FAN_RPM] {
             sample.fan.get_or_insert(rpm as f32);
         }
+        // Both channels report watts. Prefer total board power when available.
+        // A zero placeholder must not hide a valid ASIC or external reading.
+        let watts = |id: usize| match self.sensors[id] {
+            [1, value @ 1..=2000] => Some(value as f32),
+            _ => None,
+        };
+        sample.power = sample
+            .power
+            .or_else(|| watts(BOARD_POWER))
+            .or_else(|| watts(ASIC_POWER));
     }
 }
 
@@ -158,13 +185,17 @@ impl Amd {
             {
                 return None;
             }
-            driver.index = select(&adapters, address)?;
+            let get_id: Option<AdapterId> = transmute(symbol(c"ADL2_Adapter_ID_Get"));
+            driver.index = select(&adapters, address, |index| {
+                let mut id = 0;
+                (get_id?(context, index, &mut id) == 0).then_some(id)
+            })?;
             Some(driver)
         }
     }
 
     pub(super) fn supplement(&mut self, sample: &mut GpuSample) {
-        if sample.temperature.is_some() && sample.fan.is_some() {
+        if sample.temperature.is_some() && sample.fan.is_some() && sample.power.is_some() {
             return;
         }
         if let Some(read) = self.log {
@@ -214,7 +245,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adapter_selection_requires_unique_amd_pci_address() {
+    fn single_amd_pci_match_does_not_require_adapter_id_support() {
         let card = Adapter {
             vendor: 1002,
             index: 9,
@@ -228,19 +259,65 @@ mod tests {
             function: 0,
             ..card
         };
-        assert_eq!(select(&[other, card], (4, 1, 2)), Some(9));
-        assert_eq!(select(&[other, card], (4, 1, 1)), None);
-        assert_eq!(select(&[card, card], (4, 1, 2)), None);
+        assert_eq!(select(&[other, card], (4, 1, 2), |_| None), Some(9));
+        assert_eq!(select(&[other, card], (4, 1, 1), |_| None), None);
+        assert_eq!(select(&[card, card], (4, 1, 2), |_| None), None);
         assert_eq!(
             select(
                 &[Adapter {
                     vendor: 0x8086,
                     ..card
                 }],
-                (4, 1, 2)
+                (4, 1, 2),
+                |_| None,
             ),
             None
         );
+    }
+
+    #[test]
+    fn duplicate_display_controllers_must_share_a_nonzero_physical_id() {
+        let displays = [0, 1, 2, 3, 4, 5, 6].map(|index| Adapter {
+            index,
+            vendor: 1002,
+            bus: 9,
+            ..unsafe { zeroed() }
+        });
+        let address = (9, 0, 0);
+        assert_eq!(select(&displays, address, |_| Some(-32)), Some(0));
+        assert_eq!(select(&displays, address, |_| Some(0)), None);
+        assert_eq!(select(&displays, address, |i| (i != 4).then_some(1)), None);
+        assert_eq!(
+            select(&displays, address, |i| Some(if i == 6 { 2 } else { 1 })),
+            None
+        );
+    }
+
+    #[test]
+    fn power_prefers_board_watts_and_rejects_invalid_or_unsupported_channels() {
+        let mut log = Log {
+            size: size_of::<Log>() as i32,
+            sensors: [[0; 2]; 256],
+        };
+        let mut sample = GpuSample {
+            temperature: Some(51.),
+            fan: Some(0.),
+            ..Default::default()
+        };
+        for (board, asic, expected) in [
+            ([1, 41], [1, 32], Some(41.)),
+            ([0, 41], [1, 32], Some(32.)),
+            ([1, 0], [1, 32], Some(32.)),
+            ([1, 65535], [1, 32], Some(32.)),
+            ([1, -1], [1, 0], None),
+            ([0, 41], [0, 32], None),
+        ] {
+            sample.power = None;
+            log.sensors[73] = board;
+            log.sensors[23] = asic;
+            log.supplement(&mut sample);
+            assert_eq!(sample.power, expected);
+        }
     }
 
     #[test]

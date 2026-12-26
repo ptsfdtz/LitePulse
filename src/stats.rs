@@ -592,6 +592,44 @@ mod tests {
     }
 
     #[test]
+    fn toggling_smart_mode_replaces_pending_reads_and_discards_stale_activity() {
+        let (worker, _jobs) = Worker::channels();
+        let mut stats = Stats::with_sampler(Machine::default(), worker);
+        let poll = |s: &mut Stats, smart| s.poll(false, false, false, smart);
+        let sample = |app: &str, own_window| Sample {
+            activity: Some(crate::smart::Activity {
+                app: app.into(),
+                own_window,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(poll(&mut stats, false), StatsUpdate::Idle);
+        let manual = stats.worker.output.clone();
+        assert_eq!(poll(&mut stats, true), StatsUpdate::Idle);
+        assert!(manual.send(Sample::default()).is_err());
+        let (mode, active) = stats.worker.pending.lock().unwrap().take().unwrap();
+        assert_eq!(mode, (false, false, true));
+        active.send(sample("editor", false)).unwrap();
+        assert_eq!(poll(&mut stats, true), StatsUpdate::Sample);
+
+        // The settings window must preserve the active app for rule editing.
+        active.send(sample("LitePulse", true)).unwrap();
+        assert_eq!(poll(&mut stats, true), StatsUpdate::Sample);
+        assert_eq!(stats.data.activity.as_ref().unwrap().app, "editor");
+
+        active.send(sample("stale", false)).unwrap();
+        assert_eq!(poll(&mut stats, false), StatsUpdate::Idle);
+        assert!(stats.data.activity.is_none());
+        assert!(active.send(sample("late", false)).is_err());
+        let (mode, _) = stats.worker.pending.lock().unwrap().take().unwrap();
+        assert_eq!(mode, (false, false, false));
+        assert_eq!(poll(&mut stats, true), StatsUpdate::Idle);
+        assert!(stats.data.activity.is_none());
+    }
+
+    #[test]
     fn closing_inventory_drops_optional_work_and_keeps_the_strip_updating() {
         let (worker, _main_jobs) = Worker::channels();
         let (optional, _extra_jobs) = Worker::channels();

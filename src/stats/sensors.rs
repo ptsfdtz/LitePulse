@@ -78,7 +78,7 @@ impl Drop for Sensors {
     }
 }
 
-fn property(row: &IWbemClassObject, name: PCWSTR) -> Option<VARIANT> {
+pub(super) fn property(row: &IWbemClassObject, name: PCWSTR) -> Option<VARIANT> {
     let mut value = VARIANT::default();
     unsafe { row.Get(name, 0, &mut value, None, None) }.ok()?;
     Some(value)
@@ -90,7 +90,7 @@ fn string(row: &IWbemClassObject, name: PCWSTR) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn query(
+pub(super) fn query(
     service: &IWbemServices,
     sql: &str,
     mut visit: impl FnMut(&IWbemClassObject),
@@ -128,7 +128,7 @@ struct Provider {
     devices: Option<HashMap<String, String>>,
 }
 
-fn connect_service(namespace: &str) -> Option<IWbemServices> {
+pub(super) fn connect_service(namespace: &str) -> Option<IWbemServices> {
     let empty = BSTR::new();
     let service = unsafe {
         let locator: IWbemLocator =

@@ -136,6 +136,7 @@ impl Widget {
                     if !desk.borrow().test {
                         desk.borrow().tray(false)
                     }
+                    stats::watch_frames(false);
                     std::process::exit(0)
                 }
                 let Ok((resize, ms, repaint)) = this.update(cx, |v, cx| v.pulse(code, cx)) else {
@@ -297,6 +298,8 @@ impl Widget {
             std::process::exit(0)
         }
         if !d.show {
+            #[cfg(windows)]
+            stats::watch_frames(false);
             return (resize, 160, false);
         }
         let p = pointer();
@@ -384,6 +387,8 @@ impl Widget {
             .iter()
             .any(|item| item.metric.needs_sensors());
         let details = self.extended && !self.settings;
+        #[cfg(windows)]
+        stats::watch_frames(!d.test);
         if self.stats.poll(
             details,
             sensors,
@@ -526,5 +531,7 @@ fn main() {
             d.borrow_mut().setup(handle);
         }
         cx.on_window_closed(|cx| cx.quit()).detach();
-    })
+    });
+    #[cfg(windows)]
+    stats::watch_frames(false);
 }

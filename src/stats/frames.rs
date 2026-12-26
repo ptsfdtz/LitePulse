@@ -1,26 +1,172 @@
-//! Read-only consumer of RTSSSharedMemory.h v2. No hook or OSD writes.
+//! Foreground app only. Prefer fresh RTSS data when available, otherwise
+//! measure successful DirectX submissions using Windows' real-time ETW API.
+use crate::tr;
+#[path = "present.rs"]
+mod present;
+#[path = "renderers.rs"]
+mod renderers;
+use crate::stats::Worker;
 use crate::wide;
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED},
     System::{Memory::*, SystemInformation::GetTickCount},
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
-pub(super) fn sample() -> (Option<f32>, Option<f32>) {
-    unsafe {
-        let foreground = GetForegroundWindow();
-        let mut pid = 0;
-        if foreground.is_null() || GetWindowThreadProcessId(foreground, &mut pid) == 0 {
-            return (None, None);
+// WMI discovery can outlast a sample. Keep it off the UI and counters
+// threads, and discard responses for a window that lost focus.
+#[derive(Default)]
+struct Targets {
+    ids: Vec<u32>,
+    requested: Option<Instant>,
+    discovery: Option<Worker<u32, (u32, Vec<u32>)>>,
+}
+
+impl Targets {
+    fn update(&mut self, owner: u32) -> &[u32] {
+        if self.ids.first() != Some(&owner) {
+            self.ids = vec![owner];
+            self.requested = None;
         }
+        let worker = self.discovery.get_or_insert_with(|| {
+            Worker::new(|| (), |_, parent| (parent, renderers::gpu_children(parent)))
+        });
+        if let Some((_, children)) = worker
+            .results
+            .try_iter()
+            .filter(|(pid, _)| *pid == owner)
+            .last()
+        {
+            self.ids = target_ids(owner, children);
+        }
+        if self
+            .requested
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+            && worker.requests.try_send(owner).is_ok()
+        {
+            self.requested = Some(Instant::now());
+        }
+        &self.ids
+    }
+}
+
+fn target_ids(owner: u32, mut children: Vec<u32>) -> Vec<u32> {
+    children.retain(|&pid| pid != 0 && pid != owner && pid != std::process::id());
+    children.sort_unstable();
+    children.dedup();
+    children.truncate(present::MAX_TARGETS - 1);
+    children.insert(0, owner);
+    children
+}
+
+#[derive(Default)]
+struct Monitor {
+    trace: Option<present::Trace>,
+    error: Option<(u32, Instant)>,
+    targets: Targets,
+}
+
+static MONITOR: std::sync::LazyLock<Mutex<Monitor>> = std::sync::LazyLock::new(Mutex::default);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+// Hiding the widget and process::exit can both stop the sample queue.
+// End the ETW session without waiting for another sample.
+pub(crate) fn watch_frames(enabled: bool) {
+    if ENABLED.swap(enabled, Ordering::AcqRel) && !enabled {
+        *MONITOR.lock().unwrap() = Monitor::default();
+    }
+}
+
+pub(super) fn sample(sample: &mut crate::stats::Sample) {
+    let mut monitor = MONITOR.lock().unwrap();
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    sample.frame_status = tr("等待前台 DirectX 画面", "Waiting for DirectX frames");
+    if pid == 0 || pid == std::process::id() {
+        monitor.trace = None;
+        return;
+    }
+    let reading = if let Some((fps, ms)) = rtss(pid) {
+        monitor.trace = None;
+        Some((fps, ms, "RTSS", pid))
+    } else {
+        if monitor
+            .error
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(15))
+        {
+            monitor.error = None;
+        }
+        if monitor.trace.is_none() && monitor.error.is_none() {
+            match present::Trace::start() {
+                Ok(trace) => monitor.trace = Some(trace),
+                Err(code) => monitor.error = Some((code, Instant::now())),
+            }
+        }
+        let mut reading = None;
+        let Monitor { trace, targets, .. } = &mut *monitor;
+        if let Some(trace) = trace {
+            match trace.sample(targets.update(pid)) {
+                Ok(Some(frame)) => {
+                    let source = if frame.pid == pid {
+                        tr("DirectX 提交帧率", "DirectX frame submissions")
+                    } else {
+                        tr("DirectX · GPU 子进程", "DirectX · GPU child process")
+                    };
+                    reading = Some((frame.fps, Some(frame.ms), source, frame.pid));
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    monitor.error = Some((code, Instant::now()));
+                    monitor.trace = None;
+                }
+            }
+        }
+        if let Some((code, _)) = monitor.error {
+            sample.frame_status = if code == ERROR_ACCESS_DENIED {
+                tr(
+                    "缺少 Windows 跟踪权限",
+                    "Windows tracing permission required",
+                )
+            } else {
+                tr(
+                    "Windows 帧率跟踪不可用",
+                    "Windows frame tracking unavailable",
+                )
+            };
+        }
+        reading
+    };
+    if let Some((fps, ms, source, renderer)) = reading
+        && foreground == unsafe { GetForegroundWindow() }
+    {
+        sample.fps = Some(fps);
+        sample.frame_ms = ms;
+        sample.frame_status = source;
+        sample.frame_pid = Some(renderer);
+    }
+}
+
+fn rtss(pid: u32) -> Option<(f32, Option<f32>)> {
+    unsafe {
         let mapping = OpenFileMappingW(FILE_MAP_READ, 0, wide("RTSSSharedMemoryV2").as_ptr());
         if mapping.is_null() {
-            return (None, None);
+            return None;
         }
         let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
         CloseHandle(mapping);
         if view.Value.is_null() {
-            return (None, None);
+            return None;
         }
         let mut region = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
         let mut result = None;
@@ -42,10 +188,7 @@ pub(super) fn sample() -> (Option<f32>, Option<f32>) {
             });
         }
         UnmapViewOfFile(view);
-        if foreground != GetForegroundWindow() {
-            return (None, None);
-        }
-        result.map(|(fps, ms)| (Some(fps), ms)).unwrap_or_default()
+        result
     }
 }
 
@@ -107,6 +250,48 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an active foreground renderer and Windows ETW permission"]
+    fn live_foreground_renderer() {
+        // The expected PID is only an assertion. Discovery starts with
+        // GetForegroundWindow exactly like the normal widget.
+        let Ok(expected) = std::env::var("LITEPULSE_TEST_GPU_PID") else {
+            return;
+        };
+        let expected = expected.parse::<u32>().unwrap();
+        let mut observed = false;
+        watch_frames(true);
+        for _ in 0..7 {
+            let mut data = crate::stats::Sample::default();
+            sample(&mut data);
+            println!(
+                "{}: {:?} {:?} FPS {:?} ms",
+                data.frame_status, data.frame_pid, data.fps, data.frame_ms
+            );
+            if let (Some(pid), Some(fps), Some(ms)) = (data.frame_pid, data.fps, data.frame_ms) {
+                observed |= pid == expected && (fps * ms - 1000.).abs() < 0.1;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        watch_frames(false);
+        assert!(
+            observed,
+            "expected an active GPU child matching PID {expected}"
+        );
+    }
+
+    #[test]
+    fn process_filter_keeps_owner_and_only_distinct_renderers_within_etw_limit() {
+        let owner = u32::MAX;
+        let mut children = vec![0, owner, std::process::id(), 2, 2, 1];
+        children.extend(1..=20);
+        assert_eq!(
+            target_ids(owner, children),
+            vec![owner, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(target_ids(owner, Vec::new()), vec![owner]);
+    }
 
     fn fixture() -> [u32; 160] {
         let mut data = [0; 160];

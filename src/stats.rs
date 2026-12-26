@@ -5,6 +5,8 @@ mod windows;
 use self::windows as platform;
 #[cfg(windows)]
 pub(crate) use self::windows::fans;
+#[cfg(windows)]
+pub(crate) use self::windows::frames::watch_frames;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use self::windows::probe;
 #[cfg(unix)]
@@ -211,6 +213,10 @@ pub struct Sample {
     pub mhz: Option<f32>,
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
+    #[cfg(windows)]
+    pub frame_status: &'static str,
+    #[cfg(windows)]
+    pub frame_pid: Option<u32>,
     pub refresh_hz: Option<u32>,
     pub gb: f32,
     pub total: f32,

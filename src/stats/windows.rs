@@ -15,7 +15,7 @@ mod esp32;
 #[path = "fans.rs"]
 pub(crate) mod fans;
 #[path = "frames.rs"]
-mod frames;
+pub(crate) mod frames;
 #[path = "gpu.rs"]
 mod gpu;
 #[path = "hwinfo.rs"]
@@ -349,7 +349,7 @@ impl Sampler {
         s.disk = counters.disk;
         self.network.sample(&mut s);
         s.refresh_hz = refresh_hz();
-        (s.fps, s.frame_ms) = frames::sample();
+        frames::sample(&mut s);
         s.sensors = Readings {
             gpu_temp: gpu.temperature,
             gpu_fan: gpu.fan,

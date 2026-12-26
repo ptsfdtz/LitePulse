@@ -10,6 +10,8 @@ use std::{collections::HashMap, mem::*, ptr::null_mut, time::Instant};
 mod adl;
 #[path = "coretemp.rs"]
 mod coretemp;
+#[path = "esp32.rs"]
+mod esp32;
 #[path = "fans.rs"]
 pub(crate) mod fans;
 #[path = "frames.rs"]
@@ -429,6 +431,19 @@ fn additional(
     }
     #[cfg(target_arch = "x86_64")]
     probe::supplement(&mut extra, inventory.then_some(&mut rows));
+    if extra.cpu_temp.is_none()
+        && let Some(t) = esp32::cpu_temperature()
+    {
+        extra.cpu_temp = Some(t);
+        if inventory {
+            rows.push(super::SensorRow {
+                device: "ESP32 Hardware Monitor".into(),
+                label: tr("CPU 温度", "CPU temp").into(),
+                value: format!("{t:.0} °C"),
+                fan_id: None,
+            });
+        }
+    }
     if inventory {
         rows.sort_by_key(|row| {
             ![" °C", " °F", " RPM", " ℃"]

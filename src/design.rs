@@ -291,6 +291,17 @@ fn fine(x: f32, w: f32, h: f32, t: impl Into<String>, s: f32, c: u32) -> Div {
 }
 
 impl Widget {
+    // Only move the page contents. Header controls stay under the cursor
+    // even when a second click reverses a transition.
+    fn page_body(&self) -> Div {
+        let mut offset = self.motion.v[PAGE];
+        if self.settings {
+            offset += f32::from(self.appearance) - self.motion.v[SETTINGS_TAB];
+        }
+        // Keep cards and text at their normal brightness throughout navigation.
+        box_at(12. * offset.clamp(-1., 1.), 0., W as f32, H as f32)
+    }
+
     fn interpolation(&self) -> f32 {
         let t = (clock().saturating_sub(self.sample) as f32 / 204.).min(1.);
         if !self.animate_sample {
@@ -303,12 +314,13 @@ impl Widget {
     fn panel(&self, d: &Desk, pos: (f32, f32), cx: &mut Context<Self>) -> Div {
         let shift = if d.top { -1. } else { 1. } * (1. - self.progress) * 11.;
         let root = box_at(pos.0, pos.1 + shift, W as f32, H as f32)
+            .occlude()
             .rounded(unit(23.))
             .overflow_hidden()
             .opacity(self.progress)
             .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgba(0xbad6ff32))
+            .border_color(rgba(PANEL_EDGE))
             .child(brand());
         if self.settings {
             self.options(root, d, cx)

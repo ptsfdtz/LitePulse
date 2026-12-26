@@ -33,7 +33,7 @@ impl Widget {
         let geo = d.geometry();
         let h = geo.row_height as f32;
         let layout = &d.layout;
-        let appear = self.motion.v[ENTER];
+        let appear = 1.;
         let mut row = box_at(x, y, geo.width as f32, geo.height as f32)
             .opacity((0.38 + 0.62 * appear) * self.motion.v[OPACITY]);
         let back = self.motion.v[BACK];

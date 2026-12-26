@@ -24,63 +24,92 @@ use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMess
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
-// Exact critically damped spring updates keep velocity across reversals.
-// Indices 0..=2 match the settings switches in display order.
+// Keep the velocity when the user reverses direction mid-transition.
+fn spring(value: &mut f32, speed: &mut f32, dest: f32, omega: f32, dt: f32) -> bool {
+    if *value == dest && *speed == 0. {
+        return false;
+    }
+    let a = *value - dest;
+    let b = *speed + omega * a;
+    let decay = (-omega * dt).exp();
+    *value = dest + (a + b * dt) * decay;
+    *speed = (*speed - b * dt * omega) * decay;
+    if (*value - dest).abs() < 0.003 && speed.abs() < 0.15 {
+        *value = dest;
+        *speed = 0.;
+    }
+    true
+}
+
 const BACK: usize = 0;
+const HOVER_OPEN: usize = 1;
+const CLICK_THROUGH: usize = 2;
 const ALPHA_TAB: usize = 3;
 const OPACITY: usize = 4;
 const SORT: usize = 5;
-const ENTER: usize = 6;
-const REVEAL_PANEL: usize = 7;
-const COUNT: usize = 8;
+const REVEAL_PANEL: usize = 6;
+#[cfg(windows)]
+const STARTUP: usize = 7;
+const SETTINGS_TAB: usize = 8;
+const PAGE: usize = 9;
+const SMART: usize = 10;
+const COUNT: usize = 11;
+const TOGGLE_SMART: i32 = 32;
+const SET_RULE: i32 = 33;
+const TOGGLE_STRIP: i32 = 34;
+const TOGGLE_LOCK: i32 = 3;
+const TOGGLE_HOVER: i32 = 8;
 struct Motion {
     v: [f32; COUNT],
     speed: [f32; COUNT],
 }
 impl Motion {
-    fn targets(d: &Desk, open: bool) -> [f32; COUNT] {
+    fn targets(d: &Desk, open: bool, appearance: bool) -> [f32; COUNT] {
         let mut v = [0.; COUNT];
-        for (i, enabled) in [d.panel, d.hover, d.lock].into_iter().enumerate() {
-            v[i] = if enabled { 1. } else { 0. };
+        v[BACK] = f32::from(d.panel);
+        v[HOVER_OPEN] = f32::from(d.hover);
+        v[CLICK_THROUGH] = f32::from(d.lock);
+        v[SMART] = f32::from(d.smart.enabled);
+        #[cfg(windows)]
+        {
+            v[STARTUP] = f32::from(d.startup);
         }
+        v[SETTINGS_TAB] = f32::from(appearance);
         v[ALPHA_TAB] = [50, 65, 82, 90, 100]
             .iter()
             .position(|n| *n == d.alpha)
             .unwrap_or(2) as f32;
         v[OPACITY] = d.alpha as f32 / 100.;
         v[SORT] = if d.mem { 1. } else { 0. };
-        v[ENTER] = 1.;
         v[REVEAL_PANEL] = if open { 1. } else { 0. };
         v
     }
     fn new(d: &Desk) -> Self {
         Self {
-            v: Self::targets(d, false),
+            v: Self::targets(d, false, false),
             speed: [0.; COUNT],
         }
     }
-    fn update(&mut self, d: &Desk, open: bool, dt: f32) -> bool {
-        let targets = Self::targets(d, open);
+    fn enter_page(&mut self, forward: bool) {
+        self.v[PAGE] = if forward { 1. } else { -1. };
+        self.speed[PAGE] = 0.;
+    }
+    fn update(&mut self, d: &Desk, open: bool, appearance: bool, dt: f32) -> bool {
+        let targets = Self::targets(d, open, appearance);
         let mut changed = false;
         for (i, dest) in targets.into_iter().enumerate() {
-            if self.v[i] == dest && self.speed[i] == 0. {
-                continue;
-            }
-            changed = true;
-            let omega = if i == REVEAL_PANEL {
-                if open { 28. } else { 38. }
-            } else {
-                35.
+            let omega = match i {
+                REVEAL_PANEL if open => 28.,
+                REVEAL_PANEL => 38.,
+                SETTINGS_TAB | PAGE => 43.,
+                _ => 35.,
             };
-            let a = self.v[i] - dest;
-            let b = self.speed[i] + omega * a;
-            let decay = (-omega * dt).exp();
-            self.v[i] = dest + (a + b * dt) * decay;
-            self.speed[i] = (self.speed[i] - b * dt * omega) * decay;
-            if (self.v[i] - dest).abs() < 0.003 && self.speed[i].abs() < 0.15 {
-                self.v[i] = dest;
-                self.speed[i] = 0.;
-            }
+            let dt = if self.speed[i] == 0. {
+                dt.min(0.012)
+            } else {
+                dt
+            };
+            changed |= spring(&mut self.v[i], &mut self.speed[i], dest, omega, dt);
         }
         changed
     }
@@ -101,7 +130,7 @@ struct Widget {
     tasks: Tasks,
     drive_page: usize,
     dashboard_view: Dashboard,
-    list_page: usize,
+    list_scroll: gpui::UniformListScrollHandle,
     appearance: bool,
     module_page: usize,
     edit: Option<Edit>,
@@ -190,7 +219,7 @@ impl Widget {
             tasks: Tasks::default(),
             drive_page: 0,
             dashboard_view: Dashboard::Overview,
-            list_page: 0,
+            list_scroll: gpui::UniformListScrollHandle::default(),
             appearance: false,
             module_page: 0,
             edit: None,
@@ -231,7 +260,8 @@ impl Widget {
             d.show = true;
             self.settings = false;
             self.dashboard_view = Dashboard::Overview;
-            self.list_page = 0;
+            self.list_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
             self.hold_until = now + 3600;
             self.left = 0;
             self.delay_until = 0;
@@ -265,10 +295,6 @@ impl Widget {
                 24 => d.drag_done(),
                 150..=200 => d.alpha = code - 100,
                 _ => {}
-            }
-            if code == 30 {
-                self.motion.v[ENTER] = 0.;
-                self.motion.speed[ENTER] = 0.;
             }
             if !d.centered {
                 d.x += ((old - d.sw()) as f32 * d.scale * 0.5) as i32
@@ -376,7 +402,9 @@ impl Widget {
             resize = Some(true);
             self.process = 0;
         }
-        let moving = self.motion.update(&d, self.open, dt as f32 / 1000.);
+        let moving = self
+            .motion
+            .update(&d, self.open, self.appearance, dt as f32 / 1000.);
         self.progress = self.motion.v[REVEAL_PANEL];
         redraw |= moving;
         if !self.open && self.progress == 0. && self.extended {

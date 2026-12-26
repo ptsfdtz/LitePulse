@@ -6,6 +6,8 @@ use std::{
 };
 
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod win32;
 #[cfg(windows)]
 pub use win32::*;
@@ -78,6 +80,10 @@ fn pane_position(
 pub struct Desk {
     #[cfg(windows)]
     pub hwnd: isize,
+    #[cfg(windows)]
+    pub startup: bool,
+    #[cfg(windows)]
+    pub startup_error: bool,
     // The legacy layout is always the manual one, even while previewing a scene.
     pub layout: Layout,
     pub smart: Smart,
@@ -103,6 +109,29 @@ impl Desk {
     pub fn new(test: bool) -> Self {
         let data = std::fs::read_to_string(config_path()).unwrap_or_default();
         Self::from_config(test, &data)
+    }
+    #[cfg(windows)]
+    pub fn refresh_startup(&mut self) {
+        if !self.test {
+            match startup::enabled() {
+                Ok(value) => {
+                    self.startup = value;
+                    self.startup_error = false;
+                }
+                Err(_) => self.startup_error = true,
+            }
+        }
+    }
+    #[cfg(windows)]
+    pub fn toggle_startup(&mut self) {
+        let wanted = !self.startup;
+        if self.test {
+            self.startup = wanted;
+            return;
+        }
+        let failed = startup::set_enabled(wanted).is_err();
+        self.refresh_startup();
+        self.startup_error |= failed || self.startup != wanted;
     }
     fn from_config(test: bool, data: &str) -> Self {
         let mut lines = data.lines();
@@ -135,6 +164,10 @@ impl Desk {
         Self {
             #[cfg(windows)]
             hwnd: 0,
+            #[cfg(windows)]
+            startup: false,
+            #[cfg(windows)]
+            startup_error: false,
             x: get(0, 0)
                 + if vals.len() == 11 && get(3, 1) == 1 {
                     if get(4, 1) == 1 { 31 } else { 21 }

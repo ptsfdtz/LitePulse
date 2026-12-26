@@ -247,7 +247,7 @@ impl Layout {
     pub fn has(&self, metric: Metric) -> bool {
         self.items.iter().any(|item| item.metric == metric)
     }
-    // Return the affected index for pagination in the editor.
+    // Return the index of an added or moved module so the editor can reveal it.
     pub fn edit(&mut self, change: Edit) -> Option<usize> {
         match change {
             Edit::Toggle(metric) => {
@@ -264,11 +264,13 @@ impl Layout {
                 }
             }
             Edit::Style(i, style) => self.items.get_mut(i)?.style = style,
-            Edit::Move(i, j) if i < self.items.len() && j < self.items.len() => {
-                self.items.swap(i, j);
-                return Some(j);
+            Edit::Move(from, to) => {
+                if from != to && from < self.items.len() && to < self.items.len() {
+                    let item = self.items.remove(from);
+                    self.items.insert(to, item);
+                    return Some(to);
+                }
             }
-            Edit::Move(..) => (),
             Edit::Split => self.split = !self.split,
         }
         None
@@ -284,6 +286,9 @@ impl Layout {
     }
     pub fn decode(line: &str) -> Option<Self> {
         let (split, list) = line.split_once('|')?;
+        if !matches!(split, "0" | "1") {
+            return None;
+        }
         let mut result = Self {
             items: Vec::new(),
             split: split == "1",
@@ -394,6 +399,21 @@ mod tests {
         let parsed = Layout::decode("1|unknown:2,ram:3,ram:0,cpu:10").unwrap();
         assert_eq!(parsed.items.len(), 1);
         assert_eq!(Layout::decode("0|oops"), None);
+    }
+    #[test]
+    fn moving_modules_preserves_styles_and_intervening_order() {
+        let mut layout = Layout::decode("0|cpu:0,ram:1,gpu:2,down:3,up:0").unwrap();
+        let original = layout.clone();
+        assert_eq!(layout.edit(Edit::Move(1, 4)), Some(4));
+        assert_eq!(layout.encode(), "0|cpu:0,gpu:2,down:3,up:0,ram:1");
+        assert_eq!(Layout::decode(&layout.encode()), Some(layout.clone()));
+        assert_eq!(layout.edit(Edit::Move(4, 1)), Some(1));
+        assert_eq!(layout, original);
+
+        for (from, to) in [(2, 2), (5, 0), (0, 5)] {
+            assert_eq!(layout.edit(Edit::Move(from, to)), None);
+            assert_eq!(layout, original);
+        }
     }
     #[test]
     fn all_metrics_wrap_without_clipping() {

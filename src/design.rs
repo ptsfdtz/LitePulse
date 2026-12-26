@@ -12,6 +12,7 @@ use gpui::{
 use icons::{Icon, icon};
 use modules::Metric::*;
 use palette::*;
+pub(super) use settings::ModuleList;
 pub(crate) const UI_FONT: &str = if cfg!(windows) {
     "Segoe UI"
 } else {

@@ -15,6 +15,7 @@ use i18n::tr;
 use modules::*;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use smart::{SCENES, Scene, Smart};
 use stats::*;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 #[cfg(windows)]

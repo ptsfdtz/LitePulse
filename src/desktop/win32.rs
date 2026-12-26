@@ -184,6 +184,75 @@ unsafe extern "system" fn hook(
     DefSubclassProc(h, m, w, l)
 }
 impl Desk {
+    pub fn begin_panel(&mut self) {
+        self.panel_bounds = Some(self.window_bounds(true));
+    }
+
+    // Moving a transparent HWND before Present moves the old picture too.
+    // Reserve the band once on expansion, before any page is visible.
+    pub(super) fn fit_panel(&mut self, area: Area, open: bool, geo: &Geometry) {
+        if !open {
+            self.panel_bounds = None;
+            return;
+        }
+        let Some((old_x, old_y, old_w, old_h)) = self.panel_bounds else {
+            return;
+        };
+        let (x, y, w, h) = self.content_bounds(true);
+        let widest = METRICS
+            .into_iter()
+            .map(|metric| {
+                Module {
+                    metric,
+                    style: Style::Trend,
+                }
+                .width(LABEL_MAX, GAP_MAX)
+            })
+            .max()
+            .unwrap();
+        // A narrow side dock only needs room for its columns and a pane
+        // beside them. Avoid a full-monitor render target on large displays.
+        let mut left = area.left;
+        let mut right = area.right;
+        if self.dock.x != Edge::Free && self.dock.columns > 0 {
+            let max_rows =
+                ((self.height_limit - 2 * BACKDROP_INSET.1 + 4) / (geo.row_height + 4)).max(1);
+            let min_cols = METRICS.len().div_ceil(max_rows as usize) as i32;
+            let strip = self.dock.columns.max(min_cols) * widest + 2 * BACKDROP_INSET.0;
+            let band = ((strip + GAP + W) as f32 * self.scale).ceil() as i32;
+            if self.dock.x == Edge::Start {
+                right = (left + band).max(x + w).max(old_x + old_w).min(right);
+            } else {
+                left = (right - band).min(x).min(old_x).max(left);
+            }
+        }
+        // Once the band fits, retain it through edits and interrupted animations.
+        if old_x == left
+            && old_x + old_w == right
+            && old_y >= area.top
+            && old_y + old_h <= area.bottom
+            && old_y <= y
+            && y + h <= old_y + old_h
+        {
+            return;
+        }
+        let mut columns = (self.width_limit - 2 * BACKDROP_INSET.0) / widest;
+        if self.dock.x != Edge::Free {
+            columns = columns.min(self.dock.columns);
+        }
+        let rows = METRICS.len().div_ceil(columns.max(1) as usize) as i32;
+        let max_height = (geo.row_height + 4) * rows - 4 + 2 * BACKDROP_INSET.1;
+        let extra = ((max_height as f32 * self.scale).ceil() as i32 - self.strip.3).max(0);
+        let above = if self.dock.y == Edge::End {
+            extra
+        } else {
+            (self.strip.1 + self.strip.3 + extra - area.bottom).clamp(0, extra)
+        };
+        let top = (y - above).min(old_y).max(area.top);
+        let bottom = (y + h + extra - above).max(old_y + old_h).min(area.bottom);
+        self.panel_bounds = Some((left, top, right - left, bottom - top));
+    }
+
     pub fn drag_done(&mut self) {
         let r = STRIP.get();
         self.x = r.0;
@@ -302,5 +371,62 @@ impl Desk {
 pub fn invalidate(hwnd: isize) {
     unsafe {
         InvalidateRect(hwnd as HWND, null(), 0);
+    }
+}
+
+#[test]
+fn overview_and_settings_share_one_surface_until_the_panel_closes() {
+    let area = Area {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1400,
+    };
+    for smart in [false, true] {
+        let mut d = Desk::from_config(false, "697,0,0\n1|cpu:1,ram:1,read:0,write:0");
+        d.smart.enabled = smart;
+        d.scene = smart.then_some(Scene::Office);
+        let compact = d.layout_window(area, 1., false);
+        d.begin_panel();
+        let expanded = d.layout_window(area, 1., true);
+        let pane = d.visible_pane();
+        let strip = d.strip;
+        assert_eq!(reflow::union(expanded, d.content_bounds(true)), expanded);
+        for _ in 0..5 {
+            assert_eq!(d.layout_window(area, 1., true), expanded);
+            assert_eq!(d.visible_pane(), pane);
+            assert_eq!(d.strip, strip);
+        }
+        assert_eq!(d.layout_window(area, 1., false), compact);
+        assert!(d.panel_bounds.is_none());
+    }
+}
+
+#[test]
+fn single_column_panel_can_expand_without_covering_a_whole_4k_monitor() {
+    let area = Area {
+        left: -3840,
+        top: -352,
+        right: 0,
+        bottom: 1792,
+    };
+    for edge in [Edge::Start, Edge::End] {
+        let mut d = Desk::from_config(false, "-3840,-352,0\n1|cpu:1,ram:1");
+        d.dock = Dock {
+            x: edge,
+            y: Edge::Start,
+            columns: 1,
+        };
+        d.layout_window(area, 1.5, false);
+        d.begin_panel();
+        let expanded = d.layout_window(area, 1.5, true);
+        assert!(expanded.2 < (area.right - area.left) / 2);
+        for metric in METRICS {
+            if !d.layout.has(metric) {
+                d.layout.edit(Edit::Toggle(metric));
+            }
+            assert_eq!(d.layout_window(area, 1.5, true), expanded);
+            assert_eq!(reflow::union(expanded, d.content_bounds(true)), expanded);
+        }
     }
 }

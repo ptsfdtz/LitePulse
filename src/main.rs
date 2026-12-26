@@ -336,7 +336,7 @@ impl Widget {
         }
         let p = pointer();
         let in_strip = inside(p, d.strip);
-        let mut rect = d.pane;
+        let mut rect = d.visible_pane();
         let padding = ((GAP + 2) as f32 * d.scale).ceil() as i32;
         rect.0 -= padding;
         rect.1 -= padding;
@@ -397,6 +397,10 @@ impl Widget {
             }
         }
         if self.open && !self.extended {
+            // Overview and Settings share a native surface for the whole
+            // time the panel is open. A page change only repaints its body.
+            #[cfg(windows)]
+            d.begin_panel();
             self.dashboard_view = Dashboard::Overview;
             self.extended = true;
             resize = Some(true);

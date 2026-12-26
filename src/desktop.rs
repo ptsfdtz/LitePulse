@@ -506,6 +506,8 @@ impl Desk {
             px
         };
         self.pane = (px, py, pw, ph);
+        #[cfg(windows)]
+        self.fit_panel(area, open, &geo);
         self.window_bounds(open)
     }
 }

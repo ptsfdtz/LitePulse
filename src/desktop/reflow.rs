@@ -888,6 +888,48 @@ mod tests {
         assert_eq!(d.window_bounds(false), d.strip);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn editor_preserves_the_surface_and_visible_pane_across_rapid_wraps() {
+        for dock in [
+            Dock::default(),
+            Dock {
+                x: Edge::Start,
+                y: Edge::End,
+                columns: 4,
+            },
+        ] {
+            let mut d = desk(5, true);
+            d.panel = true;
+            d.centered = dock == Dock::default();
+            d.dock = dock;
+            d.layout_window(DISPLAY, 1.25, true);
+            d.begin_panel();
+            let bounds = d.layout_window(DISPLAY, 1.25, true);
+            let start = d.pane;
+            let mut wrapped = false;
+            for &metric in METRICS[5..].iter().chain(METRICS[5..].iter().rev()) {
+                let before = d.visible_pane();
+                toggle(&mut d, metric);
+                assert_eq!(d.visible_pane(), before);
+                assert_eq!(d.window_bounds(true), bounds);
+                assert_eq!(union(bounds, d.content_bounds(true)), bounds);
+                assert_eq!(d.pane.0, start.0);
+                wrapped |= d.pane.1 != start.1;
+                d.advance_reflow(DURATION_MS / 2, &mut None);
+                let mid = d.visible_pane();
+                assert!((2 * mid.1 - before.1 - d.pane.1).abs() <= 1);
+            }
+            assert!(wrapped);
+            let mut resize = None;
+            d.advance_reflow(DURATION_MS, &mut resize);
+            assert_eq!(resize, None);
+            assert_eq!(d.visible_pane(), start);
+            assert_eq!(d.layout_window(DISPLAY, 1.25, false), d.strip);
+            assert!(d.panel_bounds.is_none());
+        }
+    }
+
     #[test]
     fn wrapped_cells_enter_from_the_row_edge_instead_of_crossing_other_labels() {
         let mut d = desk(22, false);

@@ -282,15 +282,6 @@ fn brand() -> Div {
     ))
 }
 
-fn fine(x: f32, w: f32, h: f32, t: impl Into<String>, s: f32, c: u32) -> Div {
-    let t = t.into();
-    let mut group = box_at(x, 0., w, h);
-    for (a, b) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
-        group = group.child(row_text(a, b, w, h, t.clone(), s, 0x0a111d, true, false).opacity(0.82))
-    }
-    group.child(row_text(0., 0., w, h, t, s, c, true, false))
-}
-
 impl Widget {
     // Only move the page contents. Header controls stay under the cursor
     // even when a second click reverses a transition.
@@ -335,14 +326,17 @@ impl Render for Widget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.desk.borrow();
         window.set_rem_size(px(16. * d.zoom));
-        let (x, y) = if self.extended {
-            (d.strip.0.min(d.pane.0), d.strip.1.min(d.pane.1))
-        } else {
-            (d.strip.0, d.strip.1)
-        };
+        let (x, y, _, _) = d.window_bounds(self.extended);
         let pos = |a: i32, b: i32| ((a - x) as f32 / d.scale, (b - y) as f32 / d.scale);
         let strip = pos(d.strip.0, d.strip.1);
-        let strip = self.strip(&d, strip.0, strip.1);
+        let strip = self.strip(&d, strip, window.appearance()).on_mouse_down(
+            MouseButton::Right,
+            |_, _, _| {
+                if !grabbed() {
+                    send(OPEN_SETTINGS);
+                }
+            },
+        );
         #[cfg(unix)]
         let strip = strip_interactions(strip);
         let mut root = div()
@@ -351,12 +345,9 @@ impl Render for Widget {
             .overflow_hidden()
             .bg(rgba(0))
             .child(strip);
-        #[cfg(unix)]
-        {
-            root = root.on_mouse_down(MouseButton::Right, |_, _, _| send(22));
-        }
         if self.extended {
-            root = root.child(self.panel(&d, pos(d.pane.0, d.pane.1), cx));
+            let pane = d.visible_pane();
+            root = root.child(self.panel(&d, pos(pane.0, pane.1), cx));
         }
         root
     }

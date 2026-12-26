@@ -7,6 +7,7 @@ use super::macos::Hardware;
 use super::{
     ByteRates, Drive, Machine, Row, Sample, Tasks, Worker, board_name, core_label, cpu_label,
 };
+use crate::tr;
 use std::{path::Path, time::Instant};
 use sysinfo::{
     DiskRefreshKind, Disks, Motherboard, Networks, ProcessRefreshKind, ProcessesToUpdate, Product,
@@ -84,7 +85,7 @@ pub(super) fn machine() -> Machine {
         board,
         bios: bios.trim().to_owned(),
         ram: if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            "统一内存".into()
+            tr("统一内存", "Unified memory").into()
         } else {
             String::new()
         },

@@ -74,11 +74,13 @@ fn cpu_label(brand: &str) -> String {
 }
 
 fn core_label(cores: Option<usize>, logical: usize) -> String {
+    let core = crate::tr(" 核", "C");
+    let thread = crate::tr(" 线程", "T");
     match (cores.filter(|&n| n > 0), logical) {
-        (Some(n), 0) => format!("{n} 核"),
+        (Some(n), 0) => format!("{n}{core}"),
         (None, 0) => String::new(),
-        (Some(n), _) => format!("{n} 核 · {logical} 线程"),
-        (None, _) => format!("{logical} 线程"),
+        (Some(n), _) => format!("{n}{core} · {logical}{thread}"),
+        (None, _) => format!("{logical}{thread}"),
     }
 }
 
@@ -417,8 +419,11 @@ mod tests {
         assert_eq!(cpu_label(" AMD Ryzen(TM) 9 "), "AMD Ryzen 9");
         assert_eq!(cpu_label("Apple M4"), "Apple M4");
         assert_eq!(cpu_label(""), std::env::consts::ARCH);
-        assert_eq!(core_label(Some(24), 32), "24 核 · 32 线程");
-        assert_eq!(core_label(None, 128), "128 线程");
+        assert_eq!(
+            core_label(Some(24), 32),
+            crate::tr("24 核 · 32 线程", "24C · 32T")
+        );
+        assert_eq!(core_label(None, 128), crate::tr("128 线程", "128T"));
     }
 
     #[test]

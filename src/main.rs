@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 mod design;
 mod desktop;
+mod i18n;
 mod modules;
 mod stats;
 use desktop::*;
@@ -9,6 +10,7 @@ use gpui::{
     App, Application, Bounds, Timer, WindowBackgroundAppearance, WindowBounds, WindowKind,
     WindowOptions, point, prelude::*, px, size,
 };
+use i18n::tr;
 use modules::*;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

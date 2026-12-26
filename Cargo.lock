@@ -3013,6 +3013,7 @@ dependencies = [
  "metal",
  "nvml-wrapper",
  "raw-window-handle",
+ "sys-locale",
  "sysinfo 0.40.5",
  "windows 0.61.3",
  "windows-sys 0.59.0",

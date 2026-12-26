@@ -2,6 +2,9 @@
 name="litepulse"
 version="2.0.0"
 edition="2024"
+[dependencies]
+sys-locale = "0.3"
+
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 nvml-wrapper = "0.13"
 

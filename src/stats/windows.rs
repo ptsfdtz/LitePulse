@@ -61,19 +61,12 @@ pub(super) struct ProcessSnapshot {
     front: String,
 }
 
-// Keep the CPU time baselines on the worker across successive snapshots.
-#[derive(Default)]
-struct ProcessSampler {
-    prev: HashMap<u32, (u64, u64)>,
-    old: u64,
-}
-
 impl Tasks {
-    pub fn refresh(&mut self, _mem: bool) {
-        let worker = self
-            .processes
-            .get_or_insert_with(|| Worker::new(ProcessSampler::default, ProcessSampler::sample));
-        let _ = worker.requests.try_send(());
+    pub fn refresh(&mut self) {
+        let worker = self.processes.get_or_insert_with(|| {
+            Worker::new(ProcessSampler::default, |sampler, ()| sampler.sample())
+        });
+        worker.request(());
     }
 
     pub fn poll(&mut self, mem: bool) -> bool {
@@ -86,19 +79,41 @@ impl Tasks {
         };
         self.rows = snapshot.rows;
         self.front = snapshot.front;
-        // The user may have changed the sort column while sampling.
+        // The user may have switched columns while the snapshot was in progress.
         self.order(mem);
         true
     }
 }
 
+// Keep the CPU baseline on the sampling thread, even when the UI skips a frame.
+#[derive(Default)]
+struct ProcessSampler {
+    prev: HashMap<u32, (u64, u64)>,
+    old: u64,
+}
+
 impl ProcessSampler {
-    fn sample(&mut self, (): ()) -> Option<ProcessSnapshot> {
+    fn cpu_usage(&self, id: u32, birth: u64, total: u64, delta: u64) -> f32 {
+        match self.prev.get(&id) {
+            Some(&(start, old)) if start == birth => {
+                (100. * total.saturating_sub(old) as f32 / delta.max(1) as f32).min(100.)
+            }
+            _ => -1.,
+        }
+    }
+
+    fn sample(&mut self) -> Option<ProcessSnapshot> {
         unsafe {
             let mut fg = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &mut fg);
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut e: PROCESSENTRY32W = zeroed();
+            e.dwSize = size_of_val(&e) as _;
+            if Process32FirstW(snap, &mut e) == 0 {
+                CloseHandle(snap);
                 return None;
             }
             // Process kernel/user times are in 100 ns ticks, across all groups.
@@ -107,15 +122,11 @@ impl ProcessSampler {
             } else {
                 system().1
             };
-            let delta = now.saturating_sub(self.old).max(1);
-            self.old = now;
+            let delta = now.saturating_sub(self.old);
             let mut rows = Vec::with_capacity(self.prev.len());
             let mut front = tr("桌面", "Desktop").to_owned();
-            let mut e: PROCESSENTRY32W = zeroed();
-            e.dwSize = size_of_val(&e) as _;
-            let mut ok = Process32FirstW(snap, &mut e);
             let mut map = HashMap::with_capacity(self.prev.len());
-            while ok != 0 {
+            loop {
                 let id = e.th32ProcessID;
                 let name = string(&e.szExeFile).trim_end_matches(".exe").to_string();
                 if id == fg {
@@ -132,13 +143,9 @@ impl ProcessSampler {
                         let mut u = zeroed();
                         if GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) != 0 {
                             let total = ft(k) + ft(u);
-                            if let Some(&(birth, old)) = self.prev.get(&id) {
-                                if birth == ft(c) {
-                                    cpu = (100. * total.saturating_sub(old) as f32 / delta as f32)
-                                        .min(100.);
-                                }
-                            }
-                            map.insert(id, (ft(c), total));
+                            let birth = ft(c);
+                            cpu = self.cpu_usage(id, birth, total, delta);
+                            map.insert(id, (birth, total));
                         }
                         let mut info: PROCESS_MEMORY_COUNTERS = zeroed();
                         info.cb = size_of_val(&info) as _;
@@ -154,44 +161,16 @@ impl ProcessSampler {
                         mb,
                     });
                 }
-                ok = Process32NextW(snap, &mut e)
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
             }
             CloseHandle(snap);
+            self.old = now;
             self.prev = map;
             Some(ProcessSnapshot { rows, front })
         }
     }
-}
-
-#[test]
-fn process_poll_preserves_rows_on_failure_and_uses_current_sort() {
-    use std::sync::mpsc;
-    let (requests, jobs) = mpsc::sync_channel(1);
-    let (output, results) = mpsc::channel();
-    let mut tasks = Tasks {
-        processes: Some(Worker { requests, results }),
-        ..Tasks::default()
-    };
-    tasks.refresh(false);
-    assert!(jobs.try_recv().is_ok());
-    assert!(!tasks.poll(false));
-    let row = |pid, cpu, mb| Row {
-        name: format!("app{pid}"),
-        pid,
-        cpu,
-        mb,
-    };
-    let snapshot = ProcessSnapshot {
-        rows: vec![row(1, 50., 10.), row(2, 5., 100.)],
-        front: "app1".into(),
-    };
-    output.send(Some(snapshot)).unwrap();
-    assert!(tasks.poll(true));
-    assert_eq!(tasks.rows[0].pid, 2);
-    output.send(None).unwrap();
-    assert!(!tasks.poll(true));
-    assert_eq!(tasks.rows.len(), 2);
-    assert_eq!(tasks.front, "app1");
 }
 
 fn drives(temperatures: &mut storage::Temperatures) -> Vec<super::Drive> {
@@ -555,4 +534,113 @@ pub(super) fn sample_additional(gpu: &str) -> Readings {
             .count()
     );
     report.readings
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn snapshot(name: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            rows: vec![
+                Row {
+                    pid: 1,
+                    name: name.into(),
+                    cpu: 40.,
+                    mb: 10.,
+                },
+                Row {
+                    pid: 2,
+                    name: "other".into(),
+                    cpu: 5.,
+                    mb: 100.,
+                },
+            ],
+            front: name.into(),
+        }
+    }
+
+    #[test]
+    fn process_poll_applies_latest_success_and_current_sort() {
+        let (worker, _jobs) = Worker::channels();
+        let output = worker.output.clone();
+        let mut tasks = Tasks {
+            processes: Some(worker),
+            ..Default::default()
+        };
+        assert!(!tasks.poll(false));
+        output.send(Some(snapshot("old"))).unwrap();
+        output.send(Some(snapshot("current"))).unwrap();
+        output.send(None).unwrap();
+        assert!(tasks.poll(true));
+        assert_eq!(tasks.front, "current");
+        assert_eq!(tasks.rows[0].pid, 2);
+        assert_eq!(tasks.rows[1].name, tasks.front);
+
+        output.send(None).unwrap();
+        assert!(!tasks.poll(false));
+        assert_eq!(tasks.front, "current");
+        output.send(Some(snapshot("next"))).unwrap();
+        assert!(tasks.poll(false));
+        assert_eq!(tasks.rows[0].pid, 1);
+        assert_eq!(tasks.rows[0].name, "next");
+        assert!(!tasks.poll(false));
+    }
+
+    #[test]
+    fn process_refresh_coalesces_pending_work_and_disconnects_on_close() {
+        let (worker, jobs) = Worker::channels();
+        let output = worker.output.clone();
+        let mut tasks = Tasks {
+            processes: Some(worker),
+            ..Default::default()
+        };
+        tasks.refresh();
+        tasks.refresh();
+        assert_eq!(jobs.try_iter().count(), 1);
+        drop(tasks);
+        assert_eq!(jobs.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(output.send(Some(snapshot("late"))).is_err());
+    }
+
+    #[test]
+    fn closing_with_a_running_scan_releases_the_worker_without_another_scan() {
+        use std::time::Duration;
+        let (started, scans) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let processes = Worker::new(
+            move || (started, wait),
+            |(started, wait), ()| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Some(snapshot("late"))
+            },
+        );
+        let mut tasks = Tasks {
+            processes: Some(processes),
+            ..Default::default()
+        };
+        tasks.refresh();
+        scans.recv_timeout(Duration::from_secs(5)).unwrap();
+        tasks.refresh();
+        assert!(!tasks.poll(false));
+        drop(tasks);
+        release.send(()).unwrap();
+        assert_eq!(
+            scans.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn process_cpu_requires_matching_creation_time() {
+        let mut sampler = ProcessSampler::default();
+        sampler.prev.insert(7, (10, 200));
+        assert_eq!(sampler.cpu_usage(8, 10, 225, 100), -1.);
+        assert_eq!(sampler.cpu_usage(7, 11, 225, 100), -1.);
+        assert_eq!(sampler.cpu_usage(7, 10, 225, 100), 25.);
+        assert_eq!(sampler.cpu_usage(7, 10, 2, 100), 0.);
+        assert_eq!(sampler.cpu_usage(7, 10, 225, 0), 100.);
+    }
 }

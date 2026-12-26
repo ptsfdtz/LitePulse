@@ -94,7 +94,7 @@ pub(super) fn machine() -> Machine {
 }
 
 impl Tasks {
-    pub fn refresh(&mut self, _mem: bool) {
+    pub fn refresh(&mut self) {
         let worker = self.processes.get_or_insert_with(|| {
             Worker::new(
                 || {
@@ -135,7 +135,7 @@ impl Tasks {
                 },
             )
         });
-        let _ = worker.requests.try_send(());
+        worker.request(());
     }
 
     pub fn poll(&mut self, mem: bool) -> bool {

@@ -612,7 +612,7 @@ impl Widget {
                         410
                     })
         {
-            self.tasks.refresh(d.mem);
+            self.tasks.refresh();
             self.process = now;
         }
         redraw |= self.tasks.poll(d.mem) && show_processes;

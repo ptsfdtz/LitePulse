@@ -49,8 +49,8 @@ impl Targets {
         if self
             .requested
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-            && worker.requests.try_send(owner).is_ok()
         {
+            worker.request(owner);
             self.requested = Some(Instant::now());
         }
         &self.ids

@@ -4,7 +4,6 @@ use crate::stats::Stats;
 use crate::tr;
 use Metric::*;
 pub const MODULE_ROWS: usize = 8;
-pub const STRIP_PADDING: i32 = 8;
 pub const LABEL_MIN: i32 = 12;
 pub const LABEL_MAX: i32 = 20;
 pub const LABEL_DEFAULT: i32 = 15;
@@ -198,18 +197,34 @@ pub struct Module {
 }
 
 impl Module {
-    fn width(self) -> i32 {
-        let label = match self.metric {
-            Vram | VramPercent => 37,
-            Up | Down | Read | Write => 15,
+    pub fn leading(self) -> i32 {
+        if matches!(self.style, Style::Ring | Style::Bars) {
+            INDICATOR_SIZE + INDICATOR_GAP
+        } else {
+            0
+        }
+    }
+
+    pub fn trailing(self) -> i32 {
+        if self.style == Style::Trend {
+            TREND_WIDTH
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn width(self, label_size: i32, padding: i32) -> i32 {
+        // Scale the label's 13-unit advance independently of the 14-unit reading.
+        let advance = match self.metric {
+            Vram | VramPercent => 38,
+            Ram | RamGb => 30,
+            Fps | SystemTemp | SystemFan => 24,
+            metric if metric.is_rate() => 14,
+            Frame => 15,
             _ => 27,
         };
-        let chart = match self.style {
-            Style::Number => 0,
-            Style::Ring | Style::Bars => INDICATOR_SIZE + INDICATOR_GAP,
-            Style::Trend => TREND_WIDTH,
-        };
-        label + self.metric.info().3 + chart + 2 * STRIP_PADDING + 4
+        let label = (advance * label_size + 12) / 13;
+        label + self.metric.info().3 + self.leading() + self.trailing() + padding + LABEL_VALUE_GAP
     }
 }
 
@@ -307,13 +322,15 @@ impl Layout {
         }
         (!result.items.is_empty()).then_some(result)
     }
-    pub fn geometry(&self, limit: i32) -> Geometry {
+    pub fn geometry(&self, limit: i32, label_size: i32, module_gap: i32) -> Geometry {
         let height = 36;
-        let gap = if self.split { 5 } else { 0 };
+        // In split mode part of the requested spacing is outside the capsules.
+        let gap = if self.split { (module_gap + 2) / 4 } else { 0 };
+        let padding = module_gap - gap;
         let (mut x, mut y, mut width) = (0, 0, 0);
         let mut cells = Vec::with_capacity(self.items.len());
         for item in &self.items {
-            let w = item.width();
+            let w = item.width(label_size, padding);
             if x != 0 && x + w > limit {
                 x = 0;
                 y += height + 4;
@@ -324,18 +341,81 @@ impl Layout {
         }
         Geometry {
             cells,
+            label_size,
+            padding,
+            inset: (0, 0),
             width,
             height: y + height,
             row_height: height,
+        }
+    }
+
+    // Reuse the measured cells so docking never changes typography or spacing.
+    pub fn wrap_side(
+        &self,
+        mut normal: Geometry,
+        module_gap: i32,
+        height_limit: i32,
+        columns: i32,
+    ) -> Geometry {
+        let stride = normal.row_height + 4;
+        let rows = (height_limit.saturating_add(4) / stride).max(1);
+        let count = self.items.len() as i32;
+        let requested = if columns > 0 {
+            columns
+        } else {
+            normal.side_columns()
+        };
+        let mut columns = requested.max((count + rows - 1) / rows);
+        let limit = normal.width;
+        let gap = module_gap - normal.padding;
+        loop {
+            let (mut x, mut y, mut col, mut width) = (0, 0, 0, 0);
+            for cell in &mut normal.cells {
+                if col == columns || x + cell.2 > limit {
+                    x = 0;
+                    y += stride;
+                    col = 0;
+                }
+                (cell.0, cell.1) = (x, y);
+                width = width.max(x + cell.2);
+                x += cell.2 + gap;
+                col += 1;
+            }
+            // Wide charts can force an extra line even with enough columns.
+            if y + normal.row_height <= height_limit || columns >= count {
+                normal.width = width;
+                normal.height = y + normal.row_height;
+                return normal;
+            }
+            columns += 1;
         }
     }
 }
 
 pub struct Geometry {
     pub cells: Vec<(i32, i32, i32)>,
+    pub label_size: i32,
+    pub padding: i32,
+    // Outside the entire group of cells, independent of the per-module gap.
+    pub inset: (i32, i32),
     pub width: i32,
     pub height: i32,
     pub row_height: i32,
+}
+
+impl Geometry {
+    pub fn outer_size(&self) -> (i32, i32) {
+        (
+            self.width + 2 * self.inset.0,
+            self.height + 2 * self.inset.1,
+        )
+    }
+
+    pub fn side_columns(&self) -> i32 {
+        let rows = (self.height + 4) / (self.row_height + 4);
+        self.cells.len().div_ceil(2 * rows as usize).max(1) as i32
+    }
 }
 
 #[derive(Default)]
@@ -375,6 +455,26 @@ mod tests {
         assert_eq!(layout.items[0].metric.info().2, "R");
         assert_eq!(layout.items[1].metric.info().2, "W");
         assert_eq!(layout.encode(), "0|read:0,write:3");
+    }
+
+    #[test]
+    fn all_rate_modules_share_label_and_reading_columns() {
+        for style in STYLES {
+            for size in LABEL_MIN..=LABEL_MAX {
+                for gap in [GAP_MIN, GAP_DEFAULT, GAP_MAX] {
+                    let columns = |metric: Metric| {
+                        let item = Module { metric, style };
+                        let width = item.width(size, gap);
+                        let start = width - metric.info().3 - item.trailing();
+                        (width, start)
+                    };
+                    for metric in [Read, Write, Up, Down] {
+                        assert!(metric.is_rate());
+                        assert_eq!(columns(metric), columns(Down));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -424,12 +524,52 @@ mod tests {
             };
             for split in [true, false] {
                 layout.split = split;
-                let g = layout.geometry(800);
+                let g = layout.geometry(800, LABEL_DEFAULT, GAP_DEFAULT);
                 assert!(g.width <= 800 && g.height > g.row_height);
                 for (x, y, w) in g.cells {
                     assert!(x + w <= g.width && y + g.row_height <= g.height);
                 }
             }
         }
+    }
+
+    #[test]
+    fn side_wrap_preserves_each_cell_from_first_contact_to_one_column() {
+        let mut layout = Layout::decode("1|cpu:0,gpu:0,ram:0,cpu_fan:3,up:2").unwrap();
+        for split in [true, false] {
+            layout.split = split;
+            let normal = || layout.geometry(1920, 17, 9);
+            let original = normal();
+            assert_eq!(original.side_columns(), 3);
+            for (requested, columns) in [(-1, 3), (0, 3), (2, 2), (1, 1)] {
+                let geo = layout.wrap_side(normal(), 9, 800, requested);
+                assert_eq!((geo.label_size, geo.padding), (17, original.padding));
+                assert_eq!(geo.cells.len(), original.cells.len());
+                for (i, &(x, y, w)) in geo.cells.iter().enumerate() {
+                    assert_eq!(w, original.cells[i].2);
+                    assert_eq!(y, (i / columns) as i32 * (geo.row_height + 4));
+                    if i % columns == 0 {
+                        assert_eq!(x, 0);
+                    } else {
+                        let (left, _, prev) = geo.cells[i - 1];
+                        assert_eq!(x - left - prev + geo.padding, 9);
+                    }
+                    assert!(x + w <= geo.width && y + geo.row_height <= geo.height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn side_wrap_adds_columns_when_wide_charts_force_an_extra_row() {
+        let layout = Layout::decode("0|cpu:0,gpu:0,ram:0,cpu_fan:3").unwrap();
+        let normal = || layout.geometry(240, LABEL_DEFAULT, GAP_DEFAULT);
+        assert_eq!(normal().side_columns(), 1);
+        let two = layout.wrap_side(normal(), GAP_DEFAULT, 116, 1);
+        assert_eq!(two.height, 116);
+        let three = layout.wrap_side(normal(), GAP_DEFAULT, 76, 1);
+        assert_eq!(three.cells, normal().cells);
+        assert_eq!(three.height, 76);
+        assert!(three.width <= 240);
     }
 }

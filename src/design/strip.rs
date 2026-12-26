@@ -60,7 +60,7 @@ impl Widget {
             let c = accent(m);
             let (_, _, label, value_w) = m.info();
             let value = m.label(&self.stats);
-            let pad = STRIP_PADDING as f32;
+            let pad = geo.padding as f32 / 2.;
             let mut tx = pad;
             let cy = h / 2.;
             let side = INDICATOR_SIZE as f32;
@@ -88,7 +88,7 @@ impl Widget {
                 0.
             };
             let value_x = w - pad - value_w as f32 - chart_w;
-            let label_size = if matches!(m, Up | Down) { 15. } else { 11. };
+            let label_size = m.strip_label_size(geo.label_size as f32);
             let value_size = 14.;
             let label_width = value_x - tx;
             if back < 0.95 {

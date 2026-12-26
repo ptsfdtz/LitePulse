@@ -88,6 +88,8 @@ pub struct Desk {
     pub layout: Layout,
     pub smart: Smart,
     pub scene: Option<Scene>,
+    pub label_size: i32,
+    pub module_gap: i32,
     pub zoom: f32,
     width_limit: i32,
     pub lock: bool,
@@ -179,6 +181,8 @@ impl Desk {
             layout,
             scene: smart.enabled.then_some(smart.active),
             smart,
+            label_size: get(13, LABEL_DEFAULT).clamp(LABEL_MIN, LABEL_MAX),
+            module_gap: get(14, GAP_DEFAULT).clamp(GAP_MIN, GAP_MAX),
             zoom: 1.,
             width_limit: 1920,
             lock: cfg!(windows) && get(6, 0) != 0,
@@ -234,6 +238,8 @@ impl Desk {
             self.mem as i32,
             1, // Reserved for old settings files.
             1,
+            self.label_size,
+            self.module_gap,
         ];
         let mut output = format!(
             "{}\n{}",
@@ -256,7 +262,8 @@ impl Desk {
         }
     }
     pub fn geometry(&self) -> Geometry {
-        self.layout.geometry(self.width_limit)
+        self.layout
+            .geometry(self.width_limit, self.label_size, self.module_gap)
     }
     pub fn sw(&self) -> i32 {
         self.geometry().width
@@ -331,6 +338,23 @@ mod tests {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+    #[test]
+    fn strip_typography_defaults_migrates_and_round_trips() {
+        let mut desk = Desk::from_config(true, "20,10,1,1,1,0,0,65,1,1,0,1,1\n1|ram:2,cpu:3");
+        assert_eq!((desk.label_size, desk.module_gap), (15, 6));
+        for (size, gap, expected) in [
+            (18, 9, (18, 9)),
+            (99, -2, (LABEL_MAX, GAP_MIN)),
+            (1, 400, (LABEL_MIN, GAP_MAX)),
+        ] {
+            desk.label_size = size;
+            desk.module_gap = gap;
+            let saved = Desk::from_config(true, &desk.config());
+            assert_eq!((saved.label_size, saved.module_gap), expected);
+            assert_eq!(saved.layout, desk.layout);
+        }
+    }
+
     #[test]
     fn migrates_legacy_flags_and_keeps_edits() {
         let mut desk = Desk::from_config(true, "42,12,0,1,0,1,0,65,0,1,1,1,0");

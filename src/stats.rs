@@ -145,9 +145,7 @@ pub struct Row {
 pub struct Tasks {
     pub rows: Vec<Row>,
     #[cfg(windows)]
-    prev: HashMap<u32, (u64, u64)>,
-    #[cfg(windows)]
-    old: u64,
+    processes: Option<Worker<(), Option<platform::ProcessSnapshot>>>,
     #[cfg(unix)]
     processes: Option<Worker<(), Vec<Row>>>,
     pub front: String,

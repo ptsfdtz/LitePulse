@@ -413,7 +413,6 @@ impl Widget {
             self.process = now;
             redraw = true;
         }
-        #[cfg(unix)]
         if self.tasks.poll(d.mem) {
             redraw = true;
         }

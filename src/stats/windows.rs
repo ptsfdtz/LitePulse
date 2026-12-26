@@ -56,14 +56,50 @@ fn system() -> (u64, u64) {
         (ft(i), ft(k) + ft(u))
     }
 }
+pub(super) struct ProcessSnapshot {
+    rows: Vec<Row>,
+    front: String,
+}
+
+// Keep the CPU time baselines on the worker across successive snapshots.
+#[derive(Default)]
+struct ProcessSampler {
+    prev: HashMap<u32, (u64, u64)>,
+    old: u64,
+}
+
 impl Tasks {
-    pub fn refresh(&mut self, mem: bool) {
+    pub fn refresh(&mut self, _mem: bool) {
+        let worker = self
+            .processes
+            .get_or_insert_with(|| Worker::new(ProcessSampler::default, ProcessSampler::sample));
+        let _ = worker.requests.try_send(());
+    }
+
+    pub fn poll(&mut self, mem: bool) -> bool {
+        let Some(snapshot) = self
+            .processes
+            .as_ref()
+            .and_then(|worker| worker.results.try_iter().flatten().last())
+        else {
+            return false;
+        };
+        self.rows = snapshot.rows;
+        self.front = snapshot.front;
+        // The user may have changed the sort column while sampling.
+        self.order(mem);
+        true
+    }
+}
+
+impl ProcessSampler {
+    fn sample(&mut self, (): ()) -> Option<ProcessSnapshot> {
         unsafe {
             let mut fg = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &mut fg);
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
-                return;
+                return None;
             }
             // Process kernel/user times are in 100 ns ticks, across all groups.
             let now = if GetActiveProcessorGroupCount() > 1 {
@@ -73,8 +109,8 @@ impl Tasks {
             };
             let delta = now.saturating_sub(self.old).max(1);
             self.old = now;
-            self.rows.clear();
-            self.front = "桌面".into();
+            let mut rows = Vec::with_capacity(self.prev.len());
+            let mut front = tr("桌面", "Desktop").to_owned();
             let mut e: PROCESSENTRY32W = zeroed();
             e.dwSize = size_of_val(&e) as _;
             let mut ok = Process32FirstW(snap, &mut e);
@@ -83,7 +119,7 @@ impl Tasks {
                 let id = e.th32ProcessID;
                 let name = string(&e.szExeFile).trim_end_matches(".exe").to_string();
                 if id == fg {
-                    self.front = name.clone()
+                    front = name.clone()
                 }
                 if id != 0 {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
@@ -111,7 +147,7 @@ impl Tasks {
                         }
                         CloseHandle(h);
                     }
-                    self.rows.push(Row {
+                    rows.push(Row {
                         name,
                         pid: id,
                         cpu,
@@ -122,9 +158,40 @@ impl Tasks {
             }
             CloseHandle(snap);
             self.prev = map;
-            self.order(mem);
+            Some(ProcessSnapshot { rows, front })
         }
     }
+}
+
+#[test]
+fn process_poll_preserves_rows_on_failure_and_uses_current_sort() {
+    use std::sync::mpsc;
+    let (requests, jobs) = mpsc::sync_channel(1);
+    let (output, results) = mpsc::channel();
+    let mut tasks = Tasks {
+        processes: Some(Worker { requests, results }),
+        ..Tasks::default()
+    };
+    tasks.refresh(false);
+    assert!(jobs.try_recv().is_ok());
+    assert!(!tasks.poll(false));
+    let row = |pid, cpu, mb| Row {
+        name: format!("app{pid}"),
+        pid,
+        cpu,
+        mb,
+    };
+    let snapshot = ProcessSnapshot {
+        rows: vec![row(1, 50., 10.), row(2, 5., 100.)],
+        front: "app1".into(),
+    };
+    output.send(Some(snapshot)).unwrap();
+    assert!(tasks.poll(true));
+    assert_eq!(tasks.rows[0].pid, 2);
+    output.send(None).unwrap();
+    assert!(!tasks.poll(true));
+    assert_eq!(tasks.rows.len(), 2);
+    assert_eq!(tasks.front, "app1");
 }
 
 fn drives(temperatures: &mut storage::Temperatures) -> Vec<super::Drive> {

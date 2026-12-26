@@ -1,7 +1,10 @@
 use super::*;
-use gpui::{Pixels, ShapedLine, SharedString, TextStyleRefinement};
+use gpui::{FontFeatures, Pixels, ShapedLine, SharedString, TextStyleRefinement};
+use std::sync::LazyLock;
 
 const READING_SIZE: f32 = 14.;
+static TABULAR_DIGITS: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1)].into()));
 
 fn strip_backdrop(
     bounds: Bounds<gpui::Pixels>,
@@ -21,6 +24,35 @@ fn strip_backdrop(
         .border_color(rgba(if light { 0x20334e59 } else { 0xc5d5ef54 }))
 }
 
+// Measure one fixed example per format in the strip font. This keeps
+// the cell's spare space on the outside of the label and reading.
+fn reading_template(metric: Metric) -> &'static str {
+    match metric {
+        Cpu | Gpu | Ram | VramPercent => "100%",
+        RamGb | Vram => "9999.9 GB",
+        CpuTemp | GpuTemp | SystemTemp => "100 °C",
+        CpuMhz => "99.99 GHz",
+        GpuMhz => "99999 MHz",
+        CpuPower | GpuPower => "9999.9 W",
+        CpuFan | GpuFan | SystemFan => "99999 RPM",
+        Read | Write | Down | Up => "1023.9 MB/s",
+        Fps => "9999",
+        Frame => "9999.9 ms",
+    }
+}
+
+// Only the start of the right-aligned reading depends on the sample.
+fn text_origins(
+    width: Pixels,
+    label: Pixels,
+    reserved: Pixels,
+    reading: Pixels,
+    gap: Pixels,
+) -> (Pixels, Pixels) {
+    let left = (width - label - gap - reserved).max(px(0.)) / 2.;
+    (left, (width - left - reading).max(left + label + gap / 2.))
+}
+
 fn strip_text(
     (x, w): (f32, f32),
     h: f32,
@@ -34,7 +66,8 @@ fn strip_text(
     let ink = canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            let style = window.text_style();
+            let mut style = window.text_style();
+            style.font_features = TABULAR_DIGITS.clone();
             let rem = window.rem_size();
             let height = bounds.size.height;
             let shape = |text: SharedString, size: f32, color: u32| {
@@ -47,8 +80,14 @@ fn strip_text(
             let label = shape(label.into(), size, colors.label);
             let reading = shape(value, READING_SIZE, colors.value);
             let gap = unit(LABEL_VALUE_GAP as f32).to_pixels(rem);
-            let lx = (bounds.size.width - label.width - gap - reading.width).max(px(0.)) / 2.;
-            let vx = lx + label.width + gap;
+            let template = reading_template(metric);
+            let run = style.to_run(template.len());
+            let reserved = window
+                .text_system()
+                .layout_line(template, reading.font_size, &[run], None)
+                .width;
+            let (lx, vx) =
+                text_origins(bounds.size.width, label.width, reserved, reading.width, gap);
             let dpi = window.scale_factor();
             let mut paint = |line: &ShapedLine, origin, window: &mut Window| {
                 if colors.outline.a > 0. {
@@ -234,6 +273,27 @@ impl Widget {
         }
         row.child(content)
     }
+}
+
+#[test]
+fn changing_readings_keep_the_label_and_right_edge_fixed_and_centered() {
+    for scale in [0.75, 1., 1.25, 1.5] {
+        let width = px(106. * scale);
+        let gap = px(LABEL_VALUE_GAP as f32 * scale);
+        for label in [9.25, 15., 31.5].map(|n| px(n * scale)) {
+            let reserved = px(70. * scale);
+            let expected = (width - label - gap - reserved) / 2.;
+            for reading in [12., 27.25, 53., 69.75].map(|n| px(n * scale)) {
+                let (left, value_x) = text_origins(width, label, reserved, reading, gap);
+                assert_eq!(left, expected);
+                assert_eq!(value_x + reading, width - expected);
+                assert!(value_x - (left + label) >= gap);
+            }
+        }
+    }
+    let origins = |n| text_origins(px(106.), px(15.), px(81.), px(n), px(4.));
+    assert_eq!(origins(90.).0, origins(12.).0);
+    assert!(origins(90.).1 >= origins(90.).0 + px(17.));
 }
 
 #[test]

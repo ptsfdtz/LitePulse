@@ -3,7 +3,6 @@
 use crate::stats::Stats;
 use crate::tr;
 use Metric::*;
-pub const MODULE_ROWS: usize = 8;
 pub const LABEL_MIN: i32 = 12;
 pub const LABEL_MAX: i32 = 20;
 pub const LABEL_DEFAULT: i32 = 15;

@@ -16,12 +16,17 @@ pub(super) enum Icon {
     Processes,
     Back,
     Plus,
-    Up,
+    Grip,
     Down,
     Remove,
     Check,
     ChevronRight,
     ChevronLeft,
+    Office,
+    Game,
+    Code,
+    Pen,
+    Moon,
 }
 
 const STROKE: f32 = 1.5;
@@ -110,6 +115,53 @@ impl Pen {
 
     fn draw(&mut self, kind: Icon) {
         match kind {
+            Icon::Office => {
+                self.rect(2., 6., 18., 16.5, 2.);
+                self.line(&[(7., 5.5), (7., 3.5), (13., 3.5), (13., 5.5)]);
+                self.line(&[(2., 9.), (7., 11.), (13., 11.), (18., 9.)]);
+                self.line(&[(10., 10.), (10., 12.)]);
+            }
+            Icon::Game => {
+                self.path.move_to(p(6., 5.));
+                self.path.line_to(p(14., 5.));
+                self.path.curve_to(p(17.5, 8.), p(17., 5.));
+                self.path.line_to(p(18.5, 14.));
+                self.path.curve_to(p(15., 15.), p(18., 18.));
+                self.path.line_to(p(12.5, 12.5));
+                self.path.line_to(p(7.5, 12.5));
+                self.path.line_to(p(5., 15.));
+                self.path.curve_to(p(1.5, 14.), p(2., 18.));
+                self.path.line_to(p(2.5, 8.));
+                self.path.curve_to(p(6., 5.), p(3., 5.));
+                self.line(&[(5., 9.), (8., 9.)]);
+                self.line(&[(6.5, 7.5), (6.5, 10.5)]);
+                self.dot(12.5, 9.8, 0.9);
+                self.dot(14.7, 8., 0.9);
+            }
+            Icon::Code => {
+                self.line(&[(5.5, 6.), (1.5, 10.), (5.5, 14.)]);
+                self.line(&[(14.5, 6.), (18.5, 10.), (14.5, 14.)]);
+                self.line(&[(12., 3.), (8., 17.)]);
+            }
+            Icon::Pen => {
+                self.line(&[
+                    (3., 17.),
+                    (4., 12.),
+                    (14., 2.),
+                    (18., 6.),
+                    (8., 16.),
+                    (3., 17.),
+                ]);
+                self.line(&[(11.5, 4.5), (15.5, 8.5)]);
+            }
+            Icon::Moon => {
+                self.path.move_to(p(9., 2.5));
+                self.path
+                    .arc_to(p(7.6, 7.6), px(0.), true, false, p(17.5, 11.));
+                self.path
+                    .arc_to(p(6.5, 6.5), px(0.), false, true, p(9., 2.5));
+                self.path.close();
+            }
             Icon::Clock => {
                 circle(&mut self.path, 10., 10., 7.5);
                 self.line(&[(10., 5.5), (10., 10.), (13.2, 12.)]);
@@ -200,13 +252,15 @@ impl Pen {
                 self.line(&[(4., 10.), (16., 10.)]);
                 self.line(&[(10., 4.), (10., 16.)]);
             }
-            Icon::Up | Icon::Down => {
-                let (tip, base) = if matches!(kind, Icon::Up) {
-                    (3., 8.5)
-                } else {
-                    (17., 11.5)
-                };
-                self.line(&[(4.5, base), (10., tip), (15.5, base)]);
+            Icon::Grip => {
+                for x in [7., 13.] {
+                    for y in [4., 10., 16.] {
+                        self.dot(x, y, 1.6);
+                    }
+                }
+            }
+            Icon::Down => {
+                self.line(&[(4.5, 11.5), (10., 17.), (15.5, 11.5)]);
                 self.line(&[(10., 3.), (10., 17.)]);
             }
             Icon::Remove => self.line(&[(4., 10.), (16., 10.)]),

@@ -122,6 +122,22 @@ enum Dashboard {
     Sensors,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    Layout,
+    Scene(Scene),
+    General,
+}
+
+impl SettingsPage {
+    fn tab(self) -> Self {
+        match self {
+            Self::Layout | Self::Scene(_) => Self::Layout,
+            _ => Self::General,
+        }
+    }
+}
+
 struct Widget {
     motion: Motion,
     animate_sample: bool,
@@ -131,9 +147,10 @@ struct Widget {
     drive_page: usize,
     dashboard_view: Dashboard,
     list_scroll: gpui::UniformListScrollHandle,
-    appearance: bool,
-    module_page: usize,
+    settings_page: SettingsPage,
+    module_list: design::ModuleList,
     edit: Option<Edit>,
+    rule: Option<(String, Option<Scene>)>,
     history: History,
     settings: bool,
     hold_until: u64,
@@ -226,10 +243,11 @@ impl Widget {
             tasks: Tasks::default(),
             drive_page: 0,
             dashboard_view: Dashboard::Overview,
-            list_scroll: gpui::UniformListScrollHandle::default(),
-            appearance: false,
-            module_page: 0,
+            list_scroll: Default::default(),
+            settings_page: SettingsPage::Layout,
+            module_list: Default::default(),
             edit: None,
+            rule: None,
             history: History::default(),
             settings: false,
             hold_until: 0,
@@ -253,6 +271,7 @@ impl Widget {
         let mut d = self.desk.borrow_mut();
         let mut redraw = code != 0;
         let mut resize = None;
+        let mut layout_changed = false;
         #[cfg(windows)]
         if d.poll_drag() {
             self.hold_until = 0;
@@ -271,7 +290,10 @@ impl Widget {
             redraw = true;
         }
         if matches!(code, 20 | OPEN_DETAILS) {
-            // Startup, tray, strip and "查看概览" all open the same page.
+            // Only a second launch explicitly recovers a locked strip.
+            if self.open && (self.settings || self.dashboard_view != Dashboard::Overview) {
+                self.motion.enter_page(false);
+            }
             if code == 20 && d.lock {
                 d.lock = false;
                 d.save();
@@ -280,38 +302,86 @@ impl Widget {
             d.show = true;
             self.settings = false;
             self.dashboard_view = Dashboard::Overview;
-            self.list_scroll
-                .scroll_to_item(0, gpui::ScrollStrategy::Top);
             self.hold_until = now + 3600;
             self.left = 0;
             self.delay_until = 0;
             self.process = 0;
         } else if matches!(code, 21 | OPEN_SETTINGS) {
+            // The tray menu and strip open General. The gear remembers the last tab.
+            self.settings_page = if code == OPEN_SETTINGS {
+                SettingsPage::General
+            } else if self.settings_page.tab() == SettingsPage::Layout && d.smart.enabled {
+                SettingsPage::Scene(d.smart.active)
+            } else {
+                self.settings_page.tab()
+            };
+            if self.open && !self.settings {
+                self.motion.enter_page(true);
+            }
+            #[cfg(windows)]
+            {
+                d.refresh_startup();
+                self.motion.v[STARTUP] = f32::from(d.startup);
+                self.motion.speed[STARTUP] = 0.;
+            }
             d.show = true;
-            self.appearance |= code == OPEN_SETTINGS;
             self.settings = true;
-            self.hold_until = now + 750;
+            self.left = 0;
+            self.delay_until = 0;
+            self.hold_until = now + if code == OPEN_SETTINGS { 3600 } else { 750 };
         } else if code != 0 {
-            let old = d.sw();
             match code {
-                1 | TOGGLE_STRIP => d.show = !d.show,
-                TOGGLE_SMART => d.smart.toggle(),
-                2 => {
-                    d.centered = true;
-                    d.show = true;
-                    d.x = 0;
-                    d.y = 0
-                }
+                1 => d.show = false,
+                TOGGLE_STRIP => d.show = !d.show,
                 TOGGLE_LOCK => d.lock = !d.lock,
-                5 => d.panel = !d.panel,
-                30 => {
-                    if let Some(edit) = self.edit.take() {
-                        let layout = &mut d.layout;
-                        if let Some(index) = layout.edit(edit) {
-                            self.module_page = index / MODULE_ROWS;
+                TOGGLE_SMART => {
+                    d.smart.toggle();
+                    if d.smart.enabled {
+                        d.smart.observe(&self.stats.data, now);
+                    }
+                    // A tray shortcut can change modes while a layout is being edited.
+                    if self.settings && self.settings_page.tab() == SettingsPage::Layout {
+                        self.settings_page = if d.smart.enabled {
+                            SettingsPage::Scene(d.smart.active)
+                        } else {
+                            SettingsPage::Layout
+                        };
+                    }
+                }
+                SET_RULE => {
+                    if let Some((app, scene)) = self.rule.take() {
+                        d.smart.set_rule(&app, scene, &self.stats.data);
+                    }
+                }
+                #[cfg(windows)]
+                9 => d.toggle_startup(),
+                5 | 30 | 300..=499 => {
+                    let old = d.geometry();
+                    let before = d.current_layout().clone();
+                    let mut animate = true;
+                    if code == 5 {
+                        d.panel = !d.panel;
+                    } else if code >= 400 {
+                        d.module_gap = (code - 400).clamp(GAP_MIN, GAP_MAX);
+                    } else if code >= 300 {
+                        d.label_size = (code - 300).clamp(LABEL_MIN, LABEL_MAX);
+                    } else if let Some(edit) = self.edit.take() {
+                        animate = !matches!(edit, Edit::Move(..));
+                        let reveal = d.edit_layout(edit);
+                        if before.items.len() != d.current_layout().items.len() {
+                            self.module_list.layout_changed(&before, d.current_layout());
+                        } else if let Some(index) = reveal {
+                            self.module_list.scroll.scroll_to_item(index);
                         }
-                        self.module_page =
-                            self.module_page.min((layout.items.len() - 1) / MODULE_ROWS);
+                    }
+                    let new = d.geometry();
+                    if animate && (old.cells != new.cells || old.inset != new.inset) {
+                        d.begin_reflow(&before, &old);
+                        layout_changed = true;
+                    }
+                    if old.outer_size() != new.outer_size() {
+                        d.anchor_edit(&old, &new);
+                        resize = Some(true);
                     }
                 }
                 TOGGLE_HOVER => d.hover = !d.hover,
@@ -320,9 +390,6 @@ impl Widget {
                 150..=200 => d.alpha = code - 100,
                 _ => {}
             }
-            if !d.centered {
-                d.x += ((old - d.sw()) as f32 * d.scale * 0.5) as i32
-            }
             if code == 25 {
                 self.settings = true;
                 self.hold_until = 0;
@@ -330,10 +397,20 @@ impl Widget {
                 self.open = false;
                 self.delay_until = now + 640;
                 self.entered = 0;
-            } else if self.settings && matches!(code, 3 | 5 | 8 | 30 | 150..=200) {
-                resize = Some(true);
+            } else if self.settings
+                && matches!(
+                    code,
+                    TOGGLE_LOCK | 5 | TOGGLE_HOVER | 9 | 30 | TOGGLE_SMART | SET_RULE
+                        | 150..=200 | 300..=499
+                )
+            {
+                if code == TOGGLE_LOCK {
+                    resize = Some(true);
+                }
                 self.hold_until = now + 750;
-                d.save();
+                if code != 9 {
+                    d.save();
+                }
             } else {
                 self.hold_until = 0;
                 self.settings = false;
@@ -347,18 +424,26 @@ impl Widget {
                 self.delay_until = now + 480;
                 self.tasks = Tasks::default();
                 resize = Some(false);
-                d.save();
+                // The last pointer sample may be newer than the last frame.
+                // Persist a drop only after native placement has snapped it.
+                if !matches!(code, 24 | TOGGLE_STRIP) {
+                    d.save();
+                }
             }
         }
         if d.test && now - self.start > 21000 {
             std::process::exit(0)
         }
         if !d.show {
+            d.smart.clear_pending();
+            d.scene = d.smart.enabled.then_some(d.smart.active);
+            d.advance_reflow(0, &mut resize);
             #[cfg(windows)]
-            stats::watch_frames(false);
-            #[cfg(windows)]
-            if code != 0 {
-                d.sync_tray(None);
+            {
+                stats::watch_frames(false);
+                if code != 0 {
+                    d.sync_tray(None);
+                }
             }
             return (resize, NextPulse::After(160));
         }
@@ -394,7 +479,7 @@ impl Widget {
             if in_strip || (self.extended && inside(p, rect)) {
                 self.hold_until = 0;
             }
-        } else if d.test {
+        } else if d.test && !grabbed() {
             let t = now - self.start;
             self.open = t > 550 && t < 14000;
             // Exercise the on-demand inventory and return to the overview
@@ -434,11 +519,27 @@ impl Widget {
             resize = Some(true);
             self.process = 0;
         }
+        let general = self.settings_page.tab() == SettingsPage::General;
+        // The time before the click belongs to the previous layout. Paint its
+        // exact positions once, even if an earlier transition was interrupted.
+        let dt = if layout_changed { 0 } else { dt };
+        let reordering = if self.settings && self.open && !general {
+            self.module_list.update(d.current_layout(), dt)
+        } else {
+            self.module_list.cancel_drag();
+            false
+        };
+        // The time spent waiting while idle preceded the interaction.
+        // Do not skip the first part of the transition on the first frame.
+        let frame_dt = if code != 0 || old != self.open {
+            dt.min(12)
+        } else {
+            dt
+        };
         let moving = self
             .motion
-            .update(&d, self.open, self.appearance, dt as f32 / 1000.);
+            .update(&d, self.open, general, frame_dt as f32 / 1000.);
         self.progress = self.motion.v[REVEAL_PANEL];
-        redraw |= moving;
         if !self.open && self.progress == 0. && self.extended {
             self.settings = false;
             self.extended = false;
@@ -447,35 +548,57 @@ impl Widget {
             redraw = true
         }
         let previous = self.stats.val;
-        let sensors = d
-            .layout
-            .items
-            .iter()
-            .any(|item| item.metric.needs_sensors());
+        // On Windows the strip layout controls presentation, not which sensor
+        // backends are active. Keep readings ready when the overview opens.
+        let sensors = cfg!(windows)
+            || d.current_layout()
+                .items
+                .iter()
+                .any(|item| item.metric.needs_sensors());
         let details = self.extended && !self.settings;
         #[cfg(windows)]
         stats::watch_frames(!d.test);
         let inventory = details && self.dashboard_view == Dashboard::Sensors;
-        match self
+        let update = self
             .stats
-            .poll(details, sensors, inventory, d.smart.enabled)
-        {
+            .poll(details, sensors, inventory, d.smart.enabled);
+        #[cfg(windows)]
+        if code != 0 || matches!(update, StatsUpdate::Sample) {
+            d.sync_tray(Some(self.stats.val));
+        }
+        match update {
             StatsUpdate::Sample => {
                 d.smart.observe(&self.stats.data, now);
                 self.history.record(&self.stats);
                 self.previous = previous;
                 self.sample = now;
-                self.animate_sample = (self.extended && !self.settings)
-                    || d.layout
-                        .items
-                        .iter()
-                        .any(|item| item.style != Style::Number);
                 redraw = true;
             }
             StatsUpdate::Inventory => redraw |= inventory,
             StatsUpdate::Idle => {}
         }
-        if !self.settings
+        // A preview pins the editor to one profile. Automatic recognition can
+        // keep running without redirecting a drag or a style change mid-edit.
+        let scene = match self.settings_page {
+            SettingsPage::Scene(scene) if self.settings && self.open => Some(scene),
+            _ => d.smart.enabled.then_some(d.smart.active),
+        };
+        let editing =
+            self.settings && self.open && self.settings_page.tab() == SettingsPage::Layout;
+        let switched = d.can_switch_scene(scene, editing) && !grabbed() && code != 24;
+        if switched {
+            d.switch_scene(scene, self.extended);
+            self.module_list = Default::default();
+            resize = Some(self.extended);
+            redraw = true;
+        }
+        let reflow = d.advance_reflow(if switched { 0 } else { frame_dt }, &mut resize);
+        #[cfg(windows)]
+        if resize.is_none() && !reflow && self.motion.v[BACK] == 0. {
+            d.refresh_contrast(now, cx);
+        }
+        let show_processes = details && !inventory;
+        if show_processes
             && self.open
             && (self.process == 0
                 || now - self.process
@@ -487,27 +610,15 @@ impl Widget {
         {
             self.tasks.refresh(d.mem);
             self.process = now;
-            redraw = true;
         }
-        if self.tasks.poll(d.mem) {
-            redraw = true;
-        }
-        #[cfg(windows)]
-        if code != 0 || self.sample == now {
-            d.sync_tray(Some(self.stats.val));
-        }
-        let scene = d.smart.enabled.then_some(d.smart.active);
-        if d.can_switch_scene(scene, self.settings) && !grabbed() && code != 24 {
-            d.switch_scene(scene, self.extended);
-            resize = Some(self.extended);
-            redraw = true;
-        }
-        let reflow = d.advance_reflow(dt, &mut resize);
-        #[cfg(windows)]
-        if resize.is_none() && !reflow && self.motion.v[BACK] == 0. {
-            d.refresh_contrast(now, cx);
-        }
-        let tween = moving || reflow || (self.animate_sample && now - self.sample < 212);
+        redraw |= self.tasks.poll(d.mem) && show_processes;
+        self.animate_sample = now - self.sample < 212
+            && ((details && self.dashboard_view == Dashboard::Overview)
+                || d.current_layout()
+                    .items
+                    .iter()
+                    .any(|item| item.style != Style::Number));
+        let tween = moving || reordering || reflow || self.animate_sample;
         if redraw || tween || old != self.open {
             cx.notify()
         }

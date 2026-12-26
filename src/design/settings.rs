@@ -227,229 +227,170 @@ impl ModuleList {
     }
 }
 
+fn count_badge(x: f32, y: f32, count: usize) -> Div {
+    box_at(x, y, 28., 22.)
+        .rounded(unit(7.))
+        .bg(rgb(HOVER))
+        .child(row_center(0., 0., 28., 22., count.to_string(), 13., INK))
+}
+
 fn edit(control: Div, change: Edit, cx: &mut Context<Widget>) -> Div {
     control.cursor_pointer().on_mouse_down(
         MouseButton::Left,
-        cx.listener(move |this, _, _, _| {
+        cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
             this.edit = Some(change);
             send(30);
         }),
     )
 }
 
+fn pixel_stepper(x: f32, mid: f32, value: i32, min: i32, max: i32, command: i32) -> Div {
+    let mut control = box_at(x, mid - 18., 130., 36.)
+        .rounded(unit(12.))
+        .bg(rgb(PANEL))
+        .child(row_center(
+            37.,
+            0.,
+            56.,
+            36.,
+            format!("{value} px"),
+            14.,
+            SKY,
+        ));
+    for (left, icon, target) in [(3., Icon::Remove, value - 1), (93., Icon::Plus, value + 1)] {
+        let enabled = (min..=max).contains(&target);
+        let key = box_at(left, 3., 34., 30.)
+            .rounded(unit(9.))
+            .bg(rgb(if enabled { CONTROL } else { CARD }))
+            .child(glyph(
+                8.,
+                6.,
+                18.,
+                icon,
+                if enabled { INK } else { DISABLED },
+            ));
+        control = control.child(if enabled {
+            key.cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| send(command + target))
+        } else {
+            key
+        });
+    }
+    control
+}
+
 impl Widget {
+    fn switch_settings(&mut self, page: SettingsPage) {
+        let page = if page == SettingsPage::Layout && self.desk.borrow().smart.enabled {
+            SettingsPage::Scene(self.desk.borrow().smart.active)
+        } else {
+            page
+        };
+        if self.settings_page == page {
+            return;
+        }
+        if self.settings_page.tab() == page.tab() {
+            self.motion.enter_page(page != page.tab());
+        }
+        self.settings_page = page;
+        request_frame();
+    }
+
     pub(super) fn options(&self, mut root: Div, d: &Desk, cx: &mut Context<Self>) -> Div {
-        for (i, title) in ["模块编排", "外观与行为"].into_iter().enumerate() {
-            let appearance = i == 1;
+        let tab = self.motion.v[SETTINGS_TAB];
+        root = root
+            .child(
+                box_at(299., 11., 211., 30.)
+                    .rounded(unit(9.))
+                    .bg(rgb(CONTROL)),
+            )
+            .child(
+                box_at(299. + 108. * tab, 11., 103., 30.)
+                    .rounded(unit(9.))
+                    .bg(rgb(SELECTED)),
+            );
+        for (i, title) in [tr("排版", "Layout"), tr("设置", "Settings")]
+            .into_iter()
+            .enumerate()
+        {
+            let page = if i == 1 {
+                SettingsPage::General
+            } else {
+                SettingsPage::Layout
+            };
+            let weight = if i == 1 { tab } else { 1. - tab };
             root = root.child(
-                button(
+                row_center(
                     299. + i as f32 * 108.,
                     11.,
                     103.,
+                    30.,
                     title,
-                    appearance == self.appearance,
+                    13.,
+                    blend(INK, SKY, weight),
                 )
+                .rounded(unit(9.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff0a)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.appearance = appearance;
-                        cx.notify()
+                    cx.listener(move |this, _, _, _| {
+                        this.switch_settings(page);
                     }),
                 ),
             );
         }
         root = root
             .child(
-                button(610., 11., 96., "查看概览", false)
-                    .on_mouse_down(MouseButton::Left, |_, _, _| send(31)),
+                button(610., 11., 96., tr("查看概览", "Overview"), false)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| send(OPEN_DETAILS)),
             )
             .child(
-                button(716., 11., 78., "完成", true)
+                button(716., 11., 78., tr("完成", "Done"), true)
                     .on_mouse_down(MouseButton::Left, |_, _, _| send(25)),
             );
-        if self.appearance {
-            return self.appearance_panel(root, d, cx);
+        let body = self.page_body();
+        match self.settings_page {
+            SettingsPage::Layout | SettingsPage::Scene(_) => {}
+            SettingsPage::General => return root.child(self.appearance_panel(body, d, cx)),
         }
-        let layout = &d.layout;
+        // During the closing animation the strip can already be returning to
+        // the detected scene. Keep the editor showing the profile it edited.
+        let layout = match self.settings_page {
+            SettingsPage::Scene(scene) => &d.smart.layouts[scene as usize],
+            _ => d.current_layout(),
+        };
         let count = layout.items.len();
-        let pages = count.div_ceil(MODULE_ROWS);
-        let page = self.module_page.min(pages - 1);
-        let mut chosen = card(16., 54., 477., 470.)
-            .child(row_text(
-                16.,
-                0.,
-                64.,
-                50.,
-                "已选模块",
-                14.,
-                INK,
-                true,
-                false,
-            ))
-            .child(
-                box_at(81., 15., 27., 20.)
-                    .rounded(unit(7.))
-                    .bg(rgb(0x28394c))
-                    .child(row_center(
-                        0.,
-                        0.,
-                        27.,
-                        20.,
-                        count.to_string(),
-                        12.,
-                        0xc0d1e7,
-                    )),
-            )
-            .child(row_text(
-                28.,
-                43.,
-                110.,
-                28.,
-                "指标与当前值",
-                11.5,
-                FAINT,
-                false,
-                false,
-            ))
-            .child(
-                row_text(142., 43., 204., 28., "显示样式", 11.5, FAINT, false, false)
-                    .justify_center(),
-            )
-            .child(
-                row_text(363., 43., 98., 28., "排序与移除", 11.5, FAINT, false, false)
-                    .justify_center(),
-            );
-        if pages > 1 {
-            chosen = chosen.child(row_center(
-                387.,
-                0.,
-                43.,
-                50.,
-                format!("{} / {}", page + 1, pages),
-                12.,
-                FAINT,
-            ));
-            for (target, x, kind) in [
-                (page.saturating_sub(1), 356., Icon::ChevronLeft),
-                ((page + 1).min(pages - 1), 435., Icon::ChevronRight),
-            ] {
-                chosen = chosen.child(if target == page {
-                    glyph(x + 5., 17., 16., kind, 0x55667b)
-                } else {
-                    key(x, 12., kind, INK).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.module_page = target;
-                            cx.notify();
-                        }),
-                    )
-                });
+        root = root.on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
+            let list = &mut this.module_list;
+            let Some(drag) = &mut list.drag else { return };
+            if event.dragging() {
+                drag.track(event.position);
+                if !drag.started {
+                    return;
+                }
+            } else {
+                list.drag = None;
             }
-        }
-        // Limit spacing on short pages and keep all controls on one centerline.
-        let start = page * MODULE_ROWS;
-        let items = &layout.items[start..count.min(start + MODULE_ROWS)];
-        let step = (384. / items.len() as f32).floor().min(64.);
-        for (j, item) in items.iter().enumerate() {
-            let i = j + start;
-            let y = 71. + j as f32 * step;
-            let mid = y + step * 0.5;
-            let color = accent(item.metric);
-            chosen = chosen
-                .child(bar(16., y, 445., 1., GRID))
-                .child(bar(16., mid - 13., 3., 26., color))
-                .child(row_text(
-                    28.,
-                    mid - 19.,
-                    110.,
-                    20.,
-                    item.metric.info().1,
-                    13.,
-                    INK,
-                    true,
-                    false,
-                ))
-                .child(row_text(
-                    28.,
-                    mid + 1.,
-                    110.,
-                    18.,
-                    item.metric.label(&self.stats),
-                    12.,
-                    color,
-                    false,
-                    false,
-                ));
-            for (k, style) in STYLES.into_iter().enumerate() {
-                let label = ["数字", "圆环", "分段", "曲线"][k];
-                let active = item.style == style;
-                let choice = box_at(142. + k as f32 * 52., mid - 15., 48., 30.)
-                    .rounded(unit(8.))
-                    .bg(rgb(if active {
-                        blend(CARD, color, 0.16)
-                    } else {
-                        0x1d2a3b
-                    }))
-                    .hover(move |s| s.bg(rgb(blend(CARD, color, 0.24))))
-                    .child(row_center(
-                        0.,
-                        0.,
-                        48.,
-                        30.,
-                        label,
-                        12.,
-                        if active { color } else { FAINT },
-                    ));
-                chosen = chosen.child(edit(choice, Edit::Style(i, style), cx));
+            // Coalesce pointer events into the next display frame.
+            if !list.animating {
+                request_frame();
             }
-            for (x, kind, tint, enabled, action) in [
-                (
-                    363.,
-                    Icon::Up,
-                    INK,
-                    i > 0,
-                    Edit::Move(i, i.saturating_sub(1)),
-                ),
-                (399., Icon::Down, INK, i + 1 < count, Edit::Move(i, i + 1)),
-                (
-                    435.,
-                    Icon::Remove,
-                    RED,
-                    count > 1,
-                    Edit::Toggle(item.metric),
-                ),
-            ] {
-                chosen = chosen.child(if enabled {
-                    edit(key(x, mid - 13., kind, tint), action, cx)
-                } else {
-                    glyph(x + 5., mid - 8., 16., kind, 0x55667b)
-                });
-            }
-        }
-
-        let mut library = card(503., 54., 291., 470.)
-            .child(row_text(
-                15.,
-                0.,
-                115.,
-                50.,
-                "可选指标",
-                14.,
-                INK,
-                true,
-                false,
-            ))
-            .child(row_text(
-                129.,
-                0.,
-                147.,
-                50.,
-                "点击添加或移除",
-                11.5,
-                FAINT,
-                false,
-                true,
-            ));
+        }));
+        let chosen = self.chosen_modules(layout, cx);
+        let mut library = card(503., 54., 291., 470.).child(row_text(
+            15.,
+            0.,
+            115.,
+            50.,
+            tr("可选指标", "Add metrics"),
+            15.,
+            INK,
+            true,
+            false,
+        ));
         let metrics = METRICS
             .into_iter()
             .filter(|&metric| !cfg!(unix) || !matches!(metric, Fps | Frame) || layout.has(metric));
@@ -465,7 +406,7 @@ impl Widget {
                 .bg(rgb(if active {
                     blend(CARD, c, 0.13)
                 } else {
-                    0x202d3e
+                    CONTROL
                 }))
                 .hover(move |style| style.bg(rgb(blend(CARD, c, 0.21))))
                 .child(row_text(
@@ -474,7 +415,7 @@ impl Widget {
                     88.,
                     height,
                     metric.info().1,
-                    12.5,
+                    13.5,
                     if active { c } else { INK },
                     active,
                     false,
@@ -492,181 +433,474 @@ impl Widget {
                 edit(tile, Edit::Toggle(metric), cx)
             });
         }
-        root.child(chosen).child(library)
+        root.child(body.child(chosen).child(library))
     }
 
-    fn appearance_panel(&self, root: Div, d: &Desk, cx: &mut Context<Self>) -> Div {
-        let v = &self.motion.v;
-        let panel = |x, title: &str| {
-            card(x, 54., 384., 375.)
-                .child(row_text(18., 0., 348., 52., title, 15., INK, true, false))
-                .child(bar(18., 52., 348., 1., GRID))
-        };
-        let mut style = panel(16., "悬浮条外观")
-            .child(bar(18., 150., 348., 1., GRID))
-            .child(bar(18., 248., 348., 1., GRID))
+    fn chosen_modules(&self, layout: &Layout, cx: &mut Context<Self>) -> Div {
+        let count = layout.items.len();
+        let step = row_step(count);
+        let mut chosen = card(16., 54., 477., 470.)
             .child(row_text(
-                18.,
-                66.,
-                164.,
-                24.,
-                "模块排列",
-                13.5,
-                INK,
-                true,
-                false,
-            ));
-        for (i, name) in ["连续胶囊", "独立胶囊"].into_iter().enumerate() {
-            let active = d.layout.split == (i == 1);
-            let b = button(18. + i as f32 * 178., 100., 170., name, active);
-            style = style.child(if active { b } else { edit(b, Edit::Split, cx) });
-        }
-        style = style
-            .child(row_text(
-                18.,
-                164.,
-                164.,
-                24.,
-                "不透明度",
-                13.5,
+                16.,
+                0.,
+                68.,
+                50.,
+                tr("已选模块", "Modules"),
+                15.,
                 INK,
                 true,
                 false,
             ))
+            .child(count_badge(86., 14., count))
+            .child(row_text(
+                28.,
+                43.,
+                110.,
+                28.,
+                tr("指标与当前值", "Metric and value"),
+                12.5,
+                FAINT,
+                false,
+                false,
+            ))
             .child(
-                box_at(18., 195., 348., 38.)
-                    .bg(rgb(PANEL))
-                    .rounded(unit(12.)),
-            )
-            .child(
-                box_at(22. + v[ALPHA_TAB] * 68., 199., 68., 30.)
-                    .bg(rgb(0x214940))
-                    .rounded(unit(9.)),
-            );
-        for (i, n) in [50, 65, 82, 90, 100].into_iter().enumerate() {
-            style = style.child(
-                row_center(
-                    22. + i as f32 * 68.,
-                    195.,
-                    68.,
-                    38.,
-                    format!("{n}%"),
+                row_text(
+                    142.,
+                    43.,
+                    204.,
+                    28.,
+                    tr("显示样式", "Display style"),
                     12.5,
-                    if d.alpha == n { MINT } else { FAINT },
-                )
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, _| send(100 + n)),
-            );
-        }
-        let mut actions = panel(410., "交互").child(bar(18., 213., 348., 1., GRID));
-        for (i, (cmd, title, description, mid)) in [
-            (5, "深色底板", "关闭后，文字保留深色描边", 311.),
-            (8, "悬停展开详情", "鼠标停在小条上时显示仪表盘", 133.),
-            #[cfg(windows)]
-            (3, "鼠标穿透", "点击托盘图标即可解除", 294.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let on = v[i];
-            let toggle = box_at(18., mid - 34., 348., 68.)
-                .cursor_pointer()
-                .child(row_text(0., 10., 284., 24., title, 13.5, INK, true, false))
-                .child(row_text(
-                    0.,
-                    36.,
-                    284.,
-                    22.,
-                    description,
-                    12.,
                     FAINT,
                     false,
                     false,
-                ))
-                .child(bar(306., 22., 42., 24., blend(0x425165, MINT, on)))
-                .child(bar(
-                    309. + on * 18.,
-                    25.,
-                    18.,
-                    18.,
-                    blend(INK, 0x0d3428, on),
-                ))
-                .on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd));
-            if i == 0 {
-                style = style.child(toggle)
+                )
+                .justify_center(),
+            )
+            .child(
+                row_text(
+                    354.,
+                    43.,
+                    70.,
+                    28.,
+                    tr("拖动排序", "Reorder"),
+                    12.5,
+                    FAINT,
+                    false,
+                    false,
+                )
+                .justify_center(),
+            )
+            .child(
+                row_text(
+                    418.,
+                    43.,
+                    52.,
+                    28.,
+                    tr("移除", "Remove"),
+                    12.5,
+                    FAINT,
+                    false,
+                    false,
+                )
+                .justify_center(),
+            );
+
+        let list = &self.module_list;
+        let mut rows = box_at(0., 71., 477., LIST_HEIGHT)
+            .id("chosen-modules")
+            .line_height(unit(16.))
+            .overflow_y_scroll()
+            .track_scroll(&list.scroll)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
+                    let list = &mut this.module_list;
+                    let Some(drag) = &mut list.drag else { return };
+                    drag.track(event.position);
+                    if !drag.started {
+                        list.drag = None;
+                        return;
+                    }
+                    // A quick release can precede the next display frame.
+                    list.update(this.desk.borrow().current_layout(), 0);
+                    let drag = list.drag.take().unwrap();
+                    if let Some(y) = list.position(&drag, count)
+                        && drag.from != y.round() as usize
+                    {
+                        this.edit = Some(Edit::Move(drag.from, y.round() as usize));
+                        send(30);
+                    } else {
+                        request_frame();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if this.module_list.drag.take().is_some() {
+                        request_frame();
+                    }
+                }),
+            );
+
+        // Only the fixed slots participate in GPUI's scrolling and hit geometry.
+        // Paint the lifted row last, clipped to the same viewport.
+        let mut overlay = None;
+        let height = list.motion.as_ref().map_or(step, |m| m.height);
+        let mid = height / 2.;
+        for (i, item) in layout.items.iter().enumerate() {
+            let color = accent(item.metric);
+            let lifted = list
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.lifted == Some(item.metric));
+            let y = list
+                .motion
+                .as_ref()
+                .map_or(i as f32, |m| m.position[item.metric as usize]);
+            let mut slot = box_at(0., i as f32 * step, 477., step);
+            let mut row = box_at(0., (y - i as f32) * step, 477., height);
+            if lifted {
+                let top =
+                    list.offset() + list.scroll.bounds().size.height * (y * step / LIST_HEIGHT);
+                row = row.top(top).child(
+                    box_at(9., 1., 454., height - 1.)
+                        .rounded(unit(9.))
+                        .bg(rgb(blend(CARD, color, 0.16))),
+                );
             } else {
-                actions = actions.child(toggle)
+                row = row.child(bar(16., 0., 445., 1., GRID));
             }
-        }
-        #[cfg(unix)]
-        {
-            actions = actions
+            if count > 1 {
+                row = row.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let list = &mut this.module_list;
+                        let Some(bounds) = list.scroll.bounds_for_item(i) else {
+                            return;
+                        };
+                        let painted_top = bounds.top() + bounds.size.height * (y - i as f32);
+                        list.drag = Some(ModuleDrag {
+                            from: i,
+                            start: event.position,
+                            position: event.position,
+                            grab_y: event.position.y - painted_top - list.offset(),
+                            started: false,
+                        });
+                    }),
+                );
+            }
+            row = row
+                .child(bar(16., mid - 14., 3., 28., color))
                 .child(row_text(
-                    18.,
-                    270.,
-                    348.,
-                    24.,
-                    "点击小条打开概览",
-                    13.5,
+                    28.,
+                    mid - 20.,
+                    110.,
+                    21.,
+                    item.metric.info().1,
+                    14.,
                     INK,
                     true,
                     false,
                 ))
                 .child(row_text(
-                    18.,
-                    296.,
-                    348.,
-                    22.,
-                    if wayland() {
-                        "Wayland 桌面环境负责窗口位置和层级"
-                    } else {
-                        "点击概览右上角的齿轮打开设置"
-                    },
-                    12.,
-                    FAINT,
+                    28.,
+                    mid,
+                    110.,
+                    20.,
+                    item.metric.label(&self.stats),
+                    13.,
+                    color,
                     false,
                     false,
                 ));
+            for (k, style) in STYLES.into_iter().enumerate() {
+                let label = [
+                    tr("数字", "Value"),
+                    tr("圆环", "Ring"),
+                    tr("分段", "Bars"),
+                    tr("曲线", "Trend"),
+                ][k];
+                let selected = item.style == style;
+                let choice = box_at(142. + k as f32 * 52., mid - 15., 48., 30.)
+                    .rounded(unit(8.))
+                    .bg(rgb(if selected {
+                        blend(CARD, color, 0.16)
+                    } else {
+                        CONTROL
+                    }))
+                    .hover(move |s| s.bg(rgb(blend(CARD, color, 0.24))))
+                    .child(row_center(
+                        0.,
+                        0.,
+                        48.,
+                        30.,
+                        label,
+                        13.,
+                        if selected { color } else { FAINT },
+                    ));
+                row = row.child(if selected {
+                    // Consume the click so it neither starts a drag nor saves a no-op edit.
+                    choice
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                } else {
+                    edit(choice, Edit::Style(i, style), cx)
+                });
+            }
+            row = if count > 1 {
+                let grip = if lifted { color } else { FAINT };
+                row.child(glyph(379., mid - 10., 20., Icon::Grip, grip))
+                    .child(edit(
+                        key(431., mid - 13., Icon::Remove, RED),
+                        Edit::Toggle(item.metric),
+                        cx,
+                    ))
+            } else {
+                row.child(glyph(379., mid - 10., 20., Icon::Grip, DISABLED))
+                    .child(glyph(436., mid - 8., 16., Icon::Remove, DISABLED))
+            };
+            if lifted {
+                overlay = Some(
+                    box_at(0., 71., 477., LIST_HEIGHT)
+                        .overflow_hidden()
+                        .child(row),
+                );
+            } else {
+                slot = slot.child(row);
+            }
+            rows = rows.child(slot);
         }
-        let mut bottom = card(16., 439., 778., 85.)
-            .child(row_text(
+        chosen = chosen.child(rows).children(overlay);
+        if count as f32 * step > LIST_HEIGHT {
+            let scroll = list.scroll.clone();
+            chosen = chosen.child(
+                box_at(467., 71., 3., LIST_HEIGHT).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let height = bounds.size.height;
+                            let ratio = height / (height + scroll.max_offset().height);
+                            let thumb = Bounds::new(
+                                bounds.origin - point(px(0.), scroll.offset().y * ratio),
+                                size(bounds.size.width, height * ratio),
+                            );
+                            window.paint_quad(gpui::fill(thumb, rgb(SCROLL)).corner_radii(px(2.)));
+                        },
+                    )
+                    .size_full(),
+                ),
+            );
+        }
+        chosen
+    }
+
+    fn appearance_panel(&self, root: Div, d: &Desk, cx: &mut Context<Self>) -> Div {
+        let v = &self.motion.v;
+        let (height, header) = (375., 51.);
+        let names = [
+            tr("模块排列", "Layout"),
+            tr("文字配色", "Text color"),
+            tr("不透明度", "Opacity"),
+            tr("字母大小", "Label size"),
+            tr("模块间距", "Spacing"),
+        ];
+        let step = (height - header) / names.len() as f32;
+        let mid = |i: usize| header + (i as f32 + 0.5) * step;
+        let panel = |x, title: &str| {
+            card(x, 54., 384., height)
+                .child(row_text(
+                    18., 0., 348., header, title, 15., INK, true, false,
+                ))
+                .child(bar(18., header, 348., 1., GRID))
+        };
+        let divider = |i: usize| bar(18., header + i as f32 * step, 348., 1., GRID);
+        let mut style = panel(16., tr("悬浮条外观", "Bar appearance"));
+        for (i, name) in names.into_iter().enumerate() {
+            if i > 0 {
+                style = style.child(divider(i));
+            }
+            style = style.child(row_text(
                 18.,
-                18.,
-                294.,
-                24.,
-                "窗口位置",
+                mid(i) - 15.,
+                78.,
+                30.,
+                name,
                 14.,
                 INK,
                 true,
                 false,
-            ))
-            .child(row_text(
-                18.,
-                44.,
-                330.,
-                22.,
-                "拖动小条改变位置，单击打开概览",
-                12.,
-                FAINT,
-                false,
-                false,
             ));
-        let mut x = 638.;
-        for (cmd, name) in [(99, "退出 LitePulse"), (1, "隐藏小条"), (2, "顶部居中")] {
-            #[cfg(unix)]
-            if cmd == 1 || (cmd == 2 && wayland()) {
-                continue;
-            }
-            let mut action = button(x, 27.5, 122., name, false);
-            if cmd == 99 {
-                action = action.bg(rgb(0x482730)).hover(|s| s.bg(rgb(0x66303f)))
-            }
-            bottom =
-                bottom.child(action.on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd)));
-            x -= 131.;
         }
-        root.child(style).child(actions).child(bottom)
+        for (i, name) in [tr("连续胶囊", "Joined"), tr("独立胶囊", "Separate")]
+            .into_iter()
+            .enumerate()
+        {
+            let active = d.current_layout().split == (i == 1);
+            let b = button(98. + i as f32 * 138., mid(0) - 15., 130., name, active);
+            style = style.child(if active { b } else { edit(b, Edit::Split, cx) });
+        }
+        for (i, (mode, name)) in [
+            (InkMode::Auto, tr("自动", "Auto")),
+            (InkMode::Light, tr("浅色字", "Light")),
+            (InkMode::Dark, tr("深色字", "Dark")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = d.ink == mode;
+            let choice = button(98. + i as f32 * 92., mid(1) - 15., 84., name, active);
+            style = style.child(choice.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    let mut desk = this.desk.borrow_mut();
+                    if desk.ink != mode {
+                        desk.ink = mode;
+                        desk.save();
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        let alpha_y = mid(2) - 18.;
+        style = style
+            .child(pixel_stepper(
+                236.,
+                mid(3),
+                d.label_size,
+                LABEL_MIN,
+                LABEL_MAX,
+                300,
+            ))
+            .child(pixel_stepper(
+                236.,
+                mid(4),
+                d.module_gap,
+                GAP_MIN,
+                GAP_MAX,
+                400,
+            ))
+            .child(
+                box_at(98., alpha_y, 268., 36.)
+                    .bg(rgb(PANEL))
+                    .rounded(unit(12.)),
+            )
+            .child(
+                box_at(102. + v[ALPHA_TAB] * 52., alpha_y + 3., 52., 30.)
+                    .bg(rgb(SELECTED))
+                    .rounded(unit(9.)),
+            );
+        for (i, n) in [50, 65, 82, 90, 100].into_iter().enumerate() {
+            style = style.child(
+                row_center(
+                    102. + i as f32 * 52.,
+                    alpha_y,
+                    52.,
+                    36.,
+                    format!("{n}%"),
+                    12.5,
+                    if d.alpha == n { SKY } else { FAINT },
+                )
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| send(100 + n)),
+            );
+        }
+        #[cfg(windows)]
+        let (startup, tint) = if d.startup_error {
+            (
+                tr(
+                    "开机自启动 · 设置失败，点击重试",
+                    "Startup failed · Click to retry",
+                ),
+                RED,
+            )
+        } else {
+            (tr("开机自启动", "Launch at sign-in"), INK)
+        };
+        let mut actions = panel(410., tr("功能开关", "Behavior"));
+        let action_rows = [
+            (TOGGLE_SMART, tr("智能模式", "Smart mode"), v[SMART], INK),
+            (5, tr("显示底板", "Show background"), v[BACK], INK),
+            (
+                TOGGLE_HOVER,
+                tr("悬停展开详情", "Show details on hover"),
+                v[HOVER_OPEN],
+                INK,
+            ),
+            #[cfg(windows)]
+            (
+                TOGGLE_LOCK,
+                tr("鼠标穿透", "Click-through"),
+                v[CLICK_THROUGH],
+                INK,
+            ),
+            #[cfg(windows)]
+            (9, startup, v[STARTUP], tint),
+        ];
+        let step = (height - header) / action_rows.len() as f32;
+        let mid = |i: usize| header + (i as f32 + 0.5) * step;
+        for (i, (cmd, title, on, color)) in action_rows.into_iter().enumerate() {
+            if i > 0 {
+                actions = actions.child(bar(18., header + i as f32 * step, 348., 1., GRID));
+            }
+            let hit_height = step - 2.;
+            let center = hit_height * 0.5;
+            let toggle = box_at(18., mid(i) - center, 348., hit_height)
+                .cursor_pointer()
+                .child(row_text(
+                    0., 0., 284., hit_height, title, 14., color, true, false,
+                ))
+                .child(bar(306., center - 12., 42., 24., blend(TRACK, SKY, on)))
+                .child(bar(
+                    309. + on * 18.,
+                    center - 9.,
+                    18.,
+                    18.,
+                    blend(INK, PANEL, on),
+                ))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd));
+            actions = actions.child(toggle);
+        }
+        root.child(style).child(actions).child(window_actions())
     }
+}
+
+fn window_actions() -> Div {
+    let footer = card(16., 439., 778., 85.).child(row_text(
+        18.,
+        0.,
+        294.,
+        85.,
+        tr("窗口操作", "Window"),
+        14.,
+        INK,
+        true,
+        false,
+    ));
+    #[cfg(windows)]
+    let footer = footer.child(
+        button(558., 27.5, 96., tr("隐藏", "Hide"), false)
+            .on_mouse_down(MouseButton::Left, |_, _, _| send(1)),
+    );
+    footer.child(
+        colored_button(
+            664.,
+            27.5,
+            96.,
+            tr("退出", "Quit"),
+            (blend(CARD, RED, 0.16), blend(CARD, RED, 0.25), INK),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, _| send(99)),
+    )
+}
+
+#[test]
+fn window_actions_build_without_duplicate_hover() {
+    let _ = window_actions();
 }
 
 #[test]
@@ -823,4 +1057,24 @@ fn removal_only_moves_following_rows_and_readd_uses_the_new_slot() {
     list.layout_changed(&layout, &added);
     let rows = list.motion.as_ref().unwrap();
     assert!(rows.position[Ram as usize] >= rows.position[Up as usize] + 1.);
+}
+
+#[test]
+fn tab_motion_can_reverse_and_stops_requesting_frames() {
+    let d = Desk::new(true);
+    let mut motion = Motion::new(&d);
+    assert!(!motion.update(&d, false, false, 0.016));
+    assert!(motion.update(&d, false, true, 0.04));
+    let first = motion.v[SETTINGS_TAB];
+    assert!(first > 0. && first < 0.2);
+    motion.update(&d, false, true, 0.016);
+    assert!(motion.v[SETTINGS_TAB] > first);
+    motion.enter_page(false);
+    for _ in 0..18 {
+        motion.update(&d, false, false, 0.016);
+        assert!((0.0..=1.0).contains(&motion.v[SETTINGS_TAB]));
+    }
+    assert_eq!(motion.v[SETTINGS_TAB], 0.);
+    assert_eq!(motion.v[PAGE], 0.);
+    assert!(!motion.update(&d, false, false, 0.016));
 }

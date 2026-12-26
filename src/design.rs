@@ -288,7 +288,8 @@ impl Widget {
     fn page_body(&self) -> Div {
         let mut offset = self.motion.v[PAGE];
         if self.settings {
-            offset += f32::from(self.appearance) - self.motion.v[SETTINGS_TAB];
+            offset += f32::from(self.settings_page.tab() == SettingsPage::General)
+                - self.motion.v[SETTINGS_TAB];
         }
         // Keep cards and text at their normal brightness throughout navigation.
         box_at(12. * offset.clamp(-1., 1.), 0., W as f32, H as f32)

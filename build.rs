@@ -4,7 +4,16 @@ fn main() {
         println!("cargo:rerun-if-changed=meter.ico");
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=app.manifest");
-        embed_resource::compile("app.rc", embed_resource::NONE)
+        let version = [
+            format!(
+                "LP_VERSION={},{},{},0",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                env!("CARGO_PKG_VERSION_PATCH")
+            ),
+            format!(r#"LP_VERSION_STRING="{}""#, env!("CARGO_PKG_VERSION")),
+        ];
+        embed_resource::compile("app.rc", version)
             .manifest_required()
             .unwrap();
         if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {

@@ -5,10 +5,10 @@ use std::{mem::*, ptr::*};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::*, SystemServices::MK_LBUTTON},
+    System::SystemServices::MK_LBUTTON,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-const TRAY: u32 = WM_APP + 43;
+mod tray;
 pub const REVEAL: u32 = WM_APP + 44;
 #[derive(Clone, Copy)]
 struct Grab {
@@ -120,19 +120,19 @@ unsafe extern "system" fn hook(
         }
         WM_PAINT => LAST.set(clock()),
         REVEAL => {
-            CODE.set(20);
+            send(20);
             return 0;
         }
-        TRAY => {
-            match l as u32 {
-                WM_LBUTTONUP => CODE.set(20),
-                WM_RBUTTONUP => CODE.set(22),
-                _ => {}
-            }
+        tray::CALLBACK => {
+            tray::handle(h, w, l);
+            return 0;
+        }
+        _ if tray::taskbar_created(m) => {
+            tray::install(h);
             return 0;
         }
         WM_CLOSE => {
-            CODE.set(99);
+            send(99);
             return 0;
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -279,26 +279,9 @@ impl Desk {
                 GetWindowLongW(h, GWL_EXSTYLE) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as i32,
             );
             if !self.test {
-                self.tray(true)
+                self.init_tray()
             }
             self.place(false)
-        }
-    }
-    pub fn tray(&self, on: bool) {
-        unsafe {
-            let mut data: NOTIFYICONDATAW = zeroed();
-            data.cbSize = size_of_val(&data) as _;
-            data.hWnd = self.hwnd as _;
-            data.uID = 42;
-            data.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
-            data.uCallbackMessage = TRAY;
-            data.hIcon = LoadIconW(GetModuleHandleW(null()), 1usize as _);
-            if data.hIcon.is_null() {
-                data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-            }
-            let tip = wide("LitePulse  ·  点击打开概览，左键同时解锁小条");
-            data.szTip[..tip.len()].copy_from_slice(&tip);
-            Shell_NotifyIconW(if on { NIM_ADD } else { NIM_DELETE }, &data);
         }
     }
     pub fn place(&mut self, open: bool) {

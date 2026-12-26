@@ -165,7 +165,7 @@ impl Widget {
                 let code = take();
                 if code == 99 {
                     if !desk.borrow().test {
-                        desk.borrow().tray(false)
+                        desk.borrow().remove_tray()
                     }
                     stats::watch_frames(false);
                     std::process::exit(0)
@@ -250,7 +250,7 @@ impl Widget {
         let mut d = self.desk.borrow_mut();
         let mut redraw = code != 0;
         let mut resize = None;
-        if matches!(code, 20 | 22 | 31) {
+        if matches!(code, 20 | OPEN_DETAILS) {
             // Startup, tray, strip and "查看概览" all open the same page.
             if code == 20 && d.lock {
                 d.lock = false;
@@ -266,20 +266,23 @@ impl Widget {
             self.left = 0;
             self.delay_until = 0;
             self.process = 0;
-        } else if code == 21 {
+        } else if matches!(code, 21 | OPEN_SETTINGS) {
+            d.show = true;
+            self.appearance |= code == OPEN_SETTINGS;
             self.settings = true;
             self.hold_until = now + 750;
         } else if code != 0 {
             let old = d.sw();
             match code {
-                1 => d.show = !d.show,
+                1 | TOGGLE_STRIP => d.show = !d.show,
+                TOGGLE_SMART => d.smart.toggle(),
                 2 => {
                     d.centered = true;
                     d.show = true;
                     d.x = 0;
                     d.y = 0
                 }
-                3 => d.lock = !d.lock,
+                TOGGLE_LOCK => d.lock = !d.lock,
                 5 => d.panel = !d.panel,
                 30 => {
                     if let Some(edit) = self.edit.take() {
@@ -291,7 +294,7 @@ impl Widget {
                             self.module_page.min((layout.items.len() - 1) / MODULE_ROWS);
                     }
                 }
-                8 => d.hover = !d.hover,
+                TOGGLE_HOVER => d.hover = !d.hover,
                 24 => d.drag_done(),
                 150..=200 => d.alpha = code - 100,
                 _ => {}
@@ -332,6 +335,10 @@ impl Widget {
         if !d.show {
             #[cfg(windows)]
             stats::watch_frames(false);
+            #[cfg(windows)]
+            if code != 0 {
+                d.sync_tray(None);
+            }
             return (resize, NextPulse::After(160), false);
         }
         let p = pointer();
@@ -462,6 +469,16 @@ impl Widget {
             redraw = true;
         }
         if self.tasks.poll(d.mem) {
+            redraw = true;
+        }
+        #[cfg(windows)]
+        if code != 0 || self.sample == now {
+            d.sync_tray(Some(self.stats.val));
+        }
+        let scene = d.smart.enabled.then_some(d.smart.active);
+        if d.can_switch_scene(scene, self.settings) && !grabbed() && code != 24 {
+            d.switch_scene(scene, self.extended);
+            resize = Some(self.extended);
             redraw = true;
         }
         let reflow = d.advance_reflow(dt, &mut resize);

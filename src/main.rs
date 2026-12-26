@@ -392,8 +392,12 @@ impl Widget {
         #[cfg(windows)]
         stats::watch_frames(!d.test);
         let inventory = details && self.dashboard_view == Dashboard::Sensors;
-        match self.stats.poll(details, sensors, inventory, false) {
+        match self
+            .stats
+            .poll(details, sensors, inventory, d.smart.enabled)
+        {
             StatsUpdate::Sample => {
+                d.smart.observe(&self.stats.data, now);
                 self.history.record(&self.stats);
                 self.previous = previous;
                 self.sample = now;

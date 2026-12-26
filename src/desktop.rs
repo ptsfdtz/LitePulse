@@ -78,7 +78,10 @@ fn pane_position(
 pub struct Desk {
     #[cfg(windows)]
     pub hwnd: isize,
+    // The legacy layout is always the manual one, even while previewing a scene.
     pub layout: Layout,
+    pub smart: Smart,
+    pub scene: Option<Scene>,
     pub zoom: f32,
     width_limit: i32,
     pub lock: bool,
@@ -128,6 +131,7 @@ impl Desk {
             .unwrap_or_else(|| {
                 Layout::from_flags(get(4, 1) != 0, index == 2 && get(5, 1) != 0, style)
             });
+        let smart = Smart::read(data);
         Self {
             #[cfg(windows)]
             hwnd: 0,
@@ -140,6 +144,8 @@ impl Desk {
             y: get(1, 0),
             centered: get(2, 1) != 0,
             layout,
+            scene: smart.enabled.then_some(smart.active),
+            smart,
             zoom: 1.,
             width_limit: 1920,
             lock: cfg!(windows) && get(6, 0) != 0,
@@ -168,7 +174,7 @@ impl Desk {
             && old
                 .lines()
                 .skip(1)
-                .filter(|s| s.contains('|'))
+                .filter(|s| s.starts_with("0|") || s.starts_with("1|"))
                 .nth(1)
                 .is_some()
         {
@@ -196,11 +202,25 @@ impl Desk {
             1, // Reserved for old settings files.
             1,
         ];
-        format!(
+        let mut output = format!(
             "{}\n{}",
             a.map(|v| v.to_string()).join(","),
             self.layout.encode()
-        )
+        );
+        self.smart.append_config(&mut output);
+        output
+    }
+    pub fn current_layout(&self) -> &Layout {
+        match self.scene {
+            Some(scene) => &self.smart.layouts[scene as usize],
+            None => &self.layout,
+        }
+    }
+    pub fn edit_layout(&mut self, change: Edit) -> Option<usize> {
+        match self.scene {
+            Some(scene) => self.smart.layouts[scene as usize].edit(change),
+            None => self.layout.edit(change),
+        }
     }
     pub fn geometry(&self) -> Geometry {
         self.layout.geometry(self.width_limit)

@@ -3003,7 +3003,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litepulse"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "core-foundation 0.10.0",
  "core-graphics 0.24.0",

@@ -288,6 +288,12 @@ fn rate_history(raw: &mut [[f32; 32]; 2], rates: [Option<f64>; 2]) -> [[f32; 32]
     }
 }
 
+pub enum StatsUpdate {
+    Idle,
+    Inventory,
+    Sample,
+}
+
 pub struct Stats {
     pub hist: [[f32; 32]; 3],
     pub net_hist: [[f32; 32]; 2],
@@ -350,7 +356,7 @@ impl Stats {
             .map_or(&[], |s| &s.rows)
     }
 
-    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> bool {
+    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> StatsUpdate {
         let now = Instant::now();
         let sensors_needed = details || sensors_needed;
         if now >= self.next
@@ -370,15 +376,22 @@ impl Stats {
         self.details = details;
         self.sensors_needed = sensors_needed;
         self.inventory = inventory;
-        if let Some(extra) = self
+        let extra = self
             .sensors
             .as_ref()
-            .and_then(|worker| worker.results.try_iter().last())
-        {
+            .and_then(|worker| worker.results.try_iter().last());
+        let inventory_ready = extra.is_some();
+        if let Some(extra) = extra {
             self.extra = Some(extra);
         }
         let Some(mut data) = self.worker.results.try_iter().last() else {
-            return false;
+            // Sensor inventory can finish after the regular counters. Show it
+            // immediately without shifting the history a second time.
+            return if inventory_ready {
+                StatsUpdate::Inventory
+            } else {
+                StatsUpdate::Idle
+            };
         };
         if sensors_needed
             && let Some(extra) = &self.extra
@@ -405,7 +418,7 @@ impl Stats {
             h.rotate_left(1);
             h[31] = self.val[i].max(0.);
         }
-        true
+        StatsUpdate::Sample
     }
 }
 

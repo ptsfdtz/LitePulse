@@ -389,20 +389,21 @@ impl Widget {
         let details = self.extended && !self.settings;
         #[cfg(windows)]
         stats::watch_frames(!d.test);
-        if self.stats.poll(
-            details,
-            sensors,
-            details && self.dashboard_view == Dashboard::Sensors,
-        ) {
-            self.history.record(&self.stats);
-            self.previous = previous;
-            self.sample = now;
-            self.animate_sample = (self.extended && !self.settings)
-                || d.layout
-                    .items
-                    .iter()
-                    .any(|item| item.style != Style::Number);
-            redraw = true;
+        let inventory = details && self.dashboard_view == Dashboard::Sensors;
+        match self.stats.poll(details, sensors, inventory) {
+            StatsUpdate::Sample => {
+                self.history.record(&self.stats);
+                self.previous = previous;
+                self.sample = now;
+                self.animate_sample = (self.extended && !self.settings)
+                    || d.layout
+                        .items
+                        .iter()
+                        .any(|item| item.style != Style::Number);
+                redraw = true;
+            }
+            StatsUpdate::Inventory => redraw |= inventory,
+            StatsUpdate::Idle => {}
         }
         if !self.settings
             && self.open

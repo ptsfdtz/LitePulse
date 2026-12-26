@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Pixels, Point, ScrollHandle};
+mod scenes;
 
 const LIST_HEIGHT: f32 = 384.;
 
@@ -355,6 +356,8 @@ impl Widget {
         match self.settings_page {
             SettingsPage::Layout | SettingsPage::Scene(_) => {}
             SettingsPage::General => return root.child(self.appearance_panel(body, d, cx)),
+            SettingsPage::Smart => return root.child(self.smart_panel(body, d, cx)),
+            SettingsPage::Rules => return root.child(body.child(scenes::rules(d, cx))),
             #[cfg(all(windows, target_arch = "x86_64"))]
             SettingsPage::Fans => return root.child(body.child(fan_panel(cx))),
         }
@@ -381,7 +384,39 @@ impl Widget {
                 request_frame();
             }
         }));
-        let chosen = self.chosen_modules(layout, cx);
+        let mut chosen = self.chosen_modules(layout, cx);
+        if let SettingsPage::Scene(scene) = self.settings_page {
+            for (i, title) in [tr("连续胶囊", "Joined"), tr("独立胶囊", "Separate")]
+                .into_iter()
+                .enumerate()
+            {
+                let selected = layout.split == (i == 1);
+                let control = button(128. + i as f32 * 78., 10., 73., title, selected);
+                chosen = chosen.child(if selected {
+                    control
+                } else {
+                    edit(control, Edit::Split, cx)
+                });
+            }
+            chosen = chosen.child(
+                button(
+                    293.,
+                    10.,
+                    168.,
+                    format!(
+                        "{}{}",
+                        scene.label(),
+                        tr("布局  ·  切换场景", "  ·  Switch scene")
+                    ),
+                    true,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.switch_settings(SettingsPage::Smart)),
+                ),
+            );
+        }
+
         let mut library = card(503., 54., 291., 470.).child(row_text(
             15.,
             0.,
@@ -890,6 +925,39 @@ impl Widget {
                 .on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd));
             actions = actions.child(toggle);
         }
+        let title = if d.smart.enabled {
+            format!(
+                "{}  ·  {}",
+                d.smart.active.label(),
+                tr("场景配置", "Scenes")
+            )
+        } else {
+            tr("场景配置", "Scenes").to_owned()
+        };
+        actions = actions.child(
+            box_at(122., mid(0) - 16., 182., 32.)
+                .rounded(unit(9.))
+                .bg(rgb(CONTROL))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(row_center(
+                    0.,
+                    0.,
+                    164.,
+                    32.,
+                    title,
+                    13.,
+                    if d.smart.enabled { SKY } else { INK },
+                ))
+                .child(glyph(157., 8., 16., Icon::ChevronRight, BLUE))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.switch_settings(SettingsPage::Smart);
+                    }),
+                ),
+        );
         root.child(style).child(actions).child(window_actions())
     }
 }

@@ -127,6 +127,8 @@ enum SettingsPage {
     Layout,
     Scene(Scene),
     General,
+    Smart,
+    Rules,
     #[cfg(all(windows, target_arch = "x86_64"))]
     Fans,
 }

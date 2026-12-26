@@ -1,12 +1,22 @@
 //! Stable metric IDs are written to position.ini. Append new entries without
 //! changing existing IDs, so older builds can skip unknown modules.
 use crate::stats::Stats;
+use crate::tr;
 use Metric::*;
 pub const MODULE_ROWS: usize = 8;
 pub const STRIP_PADDING: i32 = 8;
+pub const LABEL_MIN: i32 = 12;
+pub const LABEL_MAX: i32 = 20;
+pub const LABEL_DEFAULT: i32 = 15;
+pub const GAP_MIN: i32 = 4;
+pub const GAP_MAX: i32 = 24;
+pub const GAP_DEFAULT: i32 = 6;
 pub const INDICATOR_SIZE: i32 = 18;
 pub const INDICATOR_GAP: i32 = 5;
 pub const TREND_WIDTH: i32 = 44;
+pub const LABEL_VALUE_GAP: i32 = 4;
+// Includes the widest normal MB/s reading ("1023.9 MB/s") at 14 px.
+const RATE_WIDTH: i32 = 81;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
@@ -60,32 +70,38 @@ pub const METRICS: [Metric; 22] = [
 ];
 
 impl Metric {
-    // ID, settings title, compact label, reserved value width.
+    // ID, settings title, compact label, fixed width for the 14 px reading.
     pub fn info(self) -> (&'static str, &'static str, &'static str, i32) {
         match self {
-            Cpu => ("cpu", "CPU 占用", "CPU", 39),
-            Gpu => ("gpu", "GPU 占用", "GPU", 39),
-            Ram => ("ram", "内存占用", "RAM", 39),
-            RamGb => ("ram_gb", "已用内存", "RAM", 68),
-            CpuTemp => ("cpu_temp", "CPU 温度", "CPU", 51),
-            GpuTemp => ("gpu_temp", "GPU 温度", "GPU", 51),
-            CpuMhz => ("cpu_clock", "CPU 频率", "CPU", 72),
-            GpuMhz => ("gpu_clock", "GPU 频率", "GPU", 75),
-            CpuPower => ("cpu_w", "CPU 功耗", "CPU", 64),
-            GpuPower => ("gpu_w", "GPU 功耗", "GPU", 64),
-            CpuFan => ("cpu_fan", "CPU 风扇", "CPU", 86),
-            GpuFan => ("gpu_fan", "GPU 风扇", "GPU", 86),
-            Vram => ("vram", "已用显存", "VRAM", 68),
-            VramPercent => ("vram_pct", "显存占用", "VRAM", 39),
-            Read => ("read", "磁盘读取", "读", 90),
-            Write => ("write", "磁盘写入", "写", 90),
-            Down => ("down", "下载速度", "↓", 90),
-            Up => ("up", "上传速度", "↑", 90),
-            Fps => ("fps", "游戏帧率", "FPS", 43),
-            Frame => ("frame", "帧时间", "帧", 66),
-            SystemTemp => ("system_temp", "主板温度", "SYS", 51),
-            SystemFan => ("system_fan", "系统风扇", "SYS", 86),
+            Cpu => ("cpu", tr("CPU 占用", "CPU usage"), "CPU", 36),
+            Gpu => ("gpu", tr("GPU 占用", "GPU usage"), "GPU", 36),
+            Ram => ("ram", tr("内存占用", "RAM usage"), "RAM", 36),
+            RamGb => ("ram_gb", tr("已用内存", "RAM used"), "RAM", 66),
+            CpuTemp => ("cpu_temp", tr("CPU 温度", "CPU temp"), "CPU", 45),
+            GpuTemp => ("gpu_temp", tr("GPU 温度", "GPU temp"), "GPU", 45),
+            CpuMhz => ("cpu_clock", tr("CPU 频率", "CPU clock"), "CPU", 68),
+            GpuMhz => ("gpu_clock", tr("GPU 频率", "GPU clock"), "GPU", 75),
+            CpuPower => ("cpu_w", tr("CPU 功耗", "CPU power"), "CPU", 61),
+            GpuPower => ("gpu_w", tr("GPU 功耗", "GPU power"), "GPU", 61),
+            CpuFan => ("cpu_fan", tr("CPU 风扇", "CPU fan"), "CPU", 80),
+            GpuFan => ("gpu_fan", tr("GPU 风扇", "GPU fan"), "GPU", 80),
+            Vram => ("vram", tr("已用显存", "VRAM used"), "VRAM", 66),
+            VramPercent => ("vram_pct", tr("显存占用", "VRAM usage"), "VRAM", 36),
+            Read => ("read", tr("磁盘读取", "Disk read"), "R", RATE_WIDTH),
+            Write => ("write", tr("磁盘写入", "Disk write"), "W", RATE_WIDTH),
+            Down => ("down", tr("下载速度", "Download"), "↓", RATE_WIDTH),
+            Up => ("up", tr("上传速度", "Upload"), "↑", RATE_WIDTH),
+            Fps => ("fps", tr("游戏帧率", "Frame rate"), "FPS", 43),
+            Frame => ("frame", tr("帧时间", "Frame time"), tr("帧", "FT"), 66),
+            SystemTemp => ("system_temp", tr("主板温度", "Board temp"), "SYS", 45),
+            SystemFan => ("system_fan", tr("系统风扇", "System fan"), "SYS", 80),
         }
+    }
+    pub fn is_rate(self) -> bool {
+        matches!(self, Read | Write | Down | Up)
+    }
+    pub fn strip_label_size(self, size: f32) -> f32 {
+        size + if matches!(self, Up | Down) { 2. } else { 0. }
     }
     pub fn needs_sensors(self) -> bool {
         matches!(
@@ -348,6 +364,14 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_letters_keep_existing_ids_and_read_write_order() {
+        let layout = Layout::decode("0|read:0,write:3").unwrap();
+        assert_eq!(layout.items[0].metric.info().2, "R");
+        assert_eq!(layout.items[1].metric.info().2, "W");
+        assert_eq!(layout.encode(), "0|read:0,write:3");
+    }
+
     #[test]
     fn layout_edits_round_trip_and_keep_one_module() {
         let mut layout = Layout::from_flags(false, false, Style::Ring);

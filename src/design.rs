@@ -347,6 +347,8 @@ impl Render for Widget {
             .child(strip);
         if self.extended {
             let pane = d.visible_pane();
+            #[cfg(windows)]
+            set_visible_pane(Some(pane));
             root = root.child(self.panel(&d, pos(pane.0, pane.1), cx));
         }
         root

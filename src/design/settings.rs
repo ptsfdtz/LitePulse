@@ -253,7 +253,6 @@ impl Widget {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.appearance = appearance;
-                        dirty();
                         cx.notify()
                     }),
                 ),
@@ -341,7 +340,6 @@ impl Widget {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.module_page = target;
-                            dirty();
                             cx.notify();
                         }),
                     )

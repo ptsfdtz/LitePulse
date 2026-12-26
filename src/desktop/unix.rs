@@ -116,7 +116,7 @@ pub fn strip_interactions(strip: Div) -> Div {
             if let Some(start) = PRESS.take()
                 && (e.position - start).magnitude() < DRAG_DISTANCE
             {
-                send(31);
+                send(OPEN_DETAILS);
             }
         })
         .child(moves.absolute().size_full())
@@ -130,14 +130,17 @@ pub fn pointer() -> (i32, i32) {
     POINTER.get()
 }
 
-// GPUI schedules repaints from cx.notify() without a native invalidation.
-pub fn dirty() {}
-
 impl Desk {
     pub fn drag_done(&mut self) {
         self.x = self.strip.0;
         self.y = self.strip.1;
         self.centered = false;
+        if !wayland() {
+            // The compositor has already translated the original strip.
+            // Resolve snapping once it has relinquished the window.
+            let middle = (self.x + self.strip.2 / 2, self.y + self.strip.3 / 2);
+            self.drag = Some(self.placement().grab(middle));
+        }
     }
 
     pub fn observe_window(&mut self, window: &Window, open: bool) {
@@ -168,12 +171,7 @@ impl Desk {
             return;
         }
         let local = window.platform_mouse_position();
-        let (x, y, _, _) = self.strip;
-        let (x, y) = if open {
-            (x.min(self.pane.0), y.min(self.pane.1))
-        } else {
-            (x, y)
-        };
+        let (x, y, _, _) = self.window_bounds(open);
         POINTER.set((
             x + f32::from(local.x).floor() as i32,
             y + f32::from(local.y).floor() as i32,
@@ -220,16 +218,7 @@ impl Desk {
         self.strip = (0, 0, s(self.sw()), s(self.sh()));
         self.pane = (0, s(self.sh() + GAP), s(W), s(H));
         self.top = true;
-        if open {
-            (
-                0,
-                0,
-                self.strip.2.max(self.pane.2),
-                self.pane.1 + self.pane.3,
-            )
-        } else {
-            self.strip
-        }
+        self.window_bounds(open)
     }
 }
 

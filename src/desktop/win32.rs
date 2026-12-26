@@ -12,18 +12,41 @@ mod tray;
 pub const REVEAL: u32 = WM_APP + 44;
 #[derive(Clone, Copy)]
 struct Grab {
-    anchor: (i32, i32),
+    drag: StripDrag,
     threshold: (i32, i32),
     moved: bool,
 }
 
-thread_local! {
-static GRAB:Cell<Option<Grab>>=const{Cell::new(None)};
-static STRIP:Cell<(i32,i32,i32,i32)>=const{Cell::new((0,0,0,0))};
-static LOCKED:Cell<bool>=const{Cell::new(false)};
-static LAST:Cell<u64>=const{Cell::new(0)};
-static NEED:Cell<u64>=const{Cell::new(0)};
+impl Grab {
+    fn finish(self, released_on_strip: bool) {
+        if self.moved {
+            send(24);
+        } else if released_on_strip {
+            send(OPEN_DETAILS);
+        }
+    }
 }
+
+thread_local! {
+    static GRAB: Cell<Option<Grab>> = const { Cell::new(None) };
+    static STRIP: Cell<Placement> = Cell::new(Placement::default());
+    static PENDING_DRAG: Cell<Option<StripDrag>> = const { Cell::new(None) };
+    static PANE: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
+// SetWindowPos can deliver a DPI change in the middle of a drag or startup.
+// Keep the layout request independent of the pending user command.
+fn request_display_change() {
+    DISPLAY_CHANGED.set(true);
+    request_frame();
+}
+
+pub fn take_display_change() -> bool {
+    DISPLAY_CHANGED.replace(false)
+}
+
 pub fn clock() -> u64 {
     // Preserve system uptime for the dashboard, but use a high resolution
     // monotonic clock between frames instead of a quantized system tick.
@@ -52,9 +75,6 @@ pub(super) async fn next_frame(hz: Option<u32>) {
     }
 }
 
-pub fn dirty() {
-    NEED.set(clock() + 45)
-}
 pub fn pointer() -> (i32, i32) {
     unsafe {
         let mut p = zeroed();
@@ -66,34 +86,37 @@ pub fn grabbed() -> bool {
     GRAB.get().is_some_and(|g| g.moved)
 }
 
-unsafe fn drag_to(h: HWND, (x, y): (i32, i32)) {
+pub fn set_visible_pane(bounds: Option<(i32, i32, i32, i32)>) {
+    PANE.set(bounds);
+}
+
+fn hit_test(point: (i32, i32)) -> isize {
+    let on_panel = PANE.get().is_some_and(|pane| inside(point, pane));
+    if on_panel || grabbed() || (!LOCKED.get() && inside(point, STRIP.get().bounds)) {
+        HTCLIENT as isize
+    } else {
+        HTTRANSPARENT as isize
+    }
+}
+
+fn drag_to((x, y): (i32, i32)) {
     let Some(mut grab) = GRAB.get() else { return };
-    let (dx, dy) = (x - grab.anchor.0, y - grab.anchor.1);
+    let (dx, dy) = (x - grab.drag.pointer.0, y - grab.drag.pointer.1);
     if (dx == 0 && dy == 0)
         || (!grab.moved && dx.abs() < grab.threshold.0 && dy.abs() < grab.threshold.1)
     {
         return;
     }
-    let mut r: RECT = zeroed();
-    if GetWindowRect(h, &mut r) == 0 {
-        return;
-    }
-    grab.anchor = (x, y);
+    // Use one native move per frame, even with a high polling rate mouse.
+    // Keep the final position until the UI loop sees the release command.
+    let first = !grab.moved;
+    grab.drag.pointer = (x, y);
     grab.moved = true;
     GRAB.set(Some(grab));
-    let mut b = STRIP.get();
-    b.0 += dx;
-    b.1 += dy;
-    STRIP.set(b);
-    SetWindowPos(
-        h,
-        null_mut(),
-        r.left + dx,
-        r.top + dy,
-        0,
-        0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    PENDING_DRAG.set(Some(grab.drag));
+    if first {
+        request_frame();
+    }
 }
 unsafe extern "system" fn hook(
     h: HWND,
@@ -107,18 +130,10 @@ unsafe extern "system" fn hook(
         WM_NCCALCSIZE => return 0,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_NCHITTEST => {
-            return if LOCKED.get() && inside(pointer(), STRIP.get()) {
-                HTTRANSPARENT as isize
-            } else {
-                HTCLIENT as isize
-            };
+            // Use the tested screen point, including negative monitor origins.
+            return hit_test((l as i16 as i32, (l >> 16) as i16 as i32));
         }
         WM_ERASEBKGND => return 1,
-        WM_PAINT if clock() > NEED.get() && clock().saturating_sub(LAST.get()) < 1500 => {
-            ValidateRect(h, null());
-            return 0;
-        }
-        WM_PAINT => LAST.set(clock()),
         REVEAL => {
             send(20);
             return 0;
@@ -136,17 +151,15 @@ unsafe extern "system" fn hook(
             return 0;
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            CODE.set(23);
-            return 0;
+            // Let GPUI update its display and input scale before the next layout.
+            request_display_change();
         }
-        WM_RBUTTONUP => {
-            CODE.set(22);
-            return 0;
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if inside(pointer(), STRIP.get()) => {
+        // Keep GPUI's right-button release from ending a native left drag.
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP if GRAB.get().is_some() => return 0,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if inside(pointer(), STRIP.get().bounds) => {
             let dpi = GetDpiForWindow(h);
             GRAB.set(Some(Grab {
-                anchor: pointer(),
+                drag: STRIP.get().grab(pointer()),
                 threshold: (
                     GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(1),
                     GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(1),
@@ -157,13 +170,13 @@ unsafe extern "system" fn hook(
             return 0;
         }
         WM_MOUSEMOVE if GRAB.get().is_some() && w & MK_LBUTTON as usize != 0 => {
-            drag_to(h, pointer());
+            drag_to(pointer());
             return 0;
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE | WM_MOUSEMOVE if GRAB.get().is_some() => {
             let pt = pointer();
             if m == WM_LBUTTONUP {
-                drag_to(h, pt);
+                drag_to(pt);
             }
             // ReleaseCapture may synchronously dispatch WM_CAPTURECHANGED.
             let grab = GRAB.take();
@@ -171,11 +184,7 @@ unsafe extern "system" fn hook(
                 ReleaseCapture();
             }
             if let Some(grab) = grab {
-                if grab.moved {
-                    CODE.set(24);
-                } else if m == WM_LBUTTONUP && inside(pt, STRIP.get()) {
-                    CODE.set(31);
-                }
+                grab.finish(m == WM_LBUTTONUP && inside(pt, STRIP.get().bounds));
             }
             return 0;
         }
@@ -253,11 +262,12 @@ impl Desk {
         self.panel_bounds = Some((left, top, right - left, bottom - top));
     }
 
-    pub fn drag_done(&mut self) {
-        let r = STRIP.get();
-        self.x = r.0;
-        self.y = r.1;
-        self.centered = false;
+    pub fn poll_drag(&mut self) -> bool {
+        if let Some(drag) = PENDING_DRAG.take() {
+            self.drag = Some(drag);
+            return true;
+        }
+        false
     }
     pub fn setup(&mut self, h: HWND) {
         unsafe {
@@ -266,7 +276,7 @@ impl Desk {
             SetWindowTextW(
                 h,
                 wide(if self.test {
-                    "LitePulse · GPUI 验证"
+                    tr("LitePulse · GPUI 验证", "LitePulse · GPUI check")
                 } else {
                     window_title()
                 })
@@ -284,15 +294,30 @@ impl Desk {
             self.place(false)
         }
     }
-    pub fn place(&mut self, open: bool) {
+    // GPUI builds the first scene before setup() shows the HWND. Position the
+    // strip inside the shared smart-mode bounds before that initial paint.
+    pub fn attach_window(&mut self, hwnd: isize) {
+        self.hwnd = hwnd;
+        if self.smart.enabled {
+            let _ = self.layout_on_monitor(false);
+        }
+    }
+
+    fn layout_on_monitor(&mut self, open: bool) -> Option<(i32, i32, i32, i32)> {
         unsafe {
             let h = self.hwnd as HWND;
+            let dragging = self.drag.is_some();
+            // The saved full-width anchor can extend onto an adjacent
+            // display when a compact strip sits near a monitor seam.
+            let anchor = if self.scene.is_some() && self.strip.2 != 0 {
+                (self.strip.0, self.strip.1)
+            } else {
+                (self.x, self.y)
+            };
+            let (x, y) = self.drag.map_or(anchor, |drag| drag.pointer);
             let monitor = MonitorFromPoint(
-                POINT {
-                    x: self.x,
-                    y: self.y,
-                },
-                if self.centered {
+                POINT { x, y },
+                if self.centered && !dragging {
                     MONITOR_DEFAULTTOPRIMARY
                 } else {
                     MONITOR_DEFAULTTONEAREST
@@ -300,10 +325,17 @@ impl Desk {
             );
             let mut info: MONITORINFO = zeroed();
             info.cbSize = size_of_val(&info) as _;
-            GetMonitorInfoW(monitor, &mut info);
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
             let area = info.rcWork;
-            let dpi = (GetDpiForWindow(h) as f32 / 96.).max(1.);
-            let (x, y, cw, ch) = self.layout_window(
+            // On launch, the HWND may still be on a different display.
+            let (mut dx, mut dy) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 || dx == 0 {
+                dx = GetDpiForWindow(h);
+            }
+            let dpi = (dx as f32 / 96.).max(1.);
+            Some(self.layout_window(
                 Area {
                     left: area.left,
                     top: area.top,
@@ -312,18 +344,41 @@ impl Desk {
                 },
                 dpi,
                 open,
-            );
+            ))
+        }
+    }
+
+    pub fn place(&mut self, open: bool) {
+        let dragging = self.drag.is_some();
+        let Some((x, y, cw, ch)) = self.layout_on_monitor(open) else {
+            return;
+        };
+        unsafe {
+            let h = self.hwnd as HWND;
             let (px, py, pw, ph) = self.pane;
-            let (_, _, w, sh) = self.strip;
-            let covered =
-                px < self.x + w && px + pw > self.x && py < self.y + sh && py + ph > self.y;
-            STRIP.set(if open && covered {
-                (0, 0, 0, 0)
-            } else {
-                self.strip
-            });
+            let (sx, sy, w, sh) = self.strip;
+            let covered = px < sx + w && px + pw > sx && py < sy + sh && py + ph > sy;
+            let mut placement = self.placement();
+            if open && covered {
+                placement.bounds = (0, 0, 0, 0);
+            }
+            STRIP.set(placement);
+            set_visible_pane(open.then(|| self.visible_pane()));
             LOCKED.set(self.lock);
-            dirty();
+            if dragging && self.show && !open {
+                let mut rect = zeroed();
+                let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+                if GetWindowRect(h, &mut rect) != 0
+                    && (rect.right - rect.left, rect.bottom - rect.top) == (cw, ch)
+                {
+                    if (rect.left, rect.top) == (x, y) {
+                        return;
+                    }
+                    flags |= SWP_NOSIZE;
+                }
+                SetWindowPos(h, null_mut(), x, y, cw, ch, flags);
+                return;
+            }
             let flags = GetWindowLongW(h, GWL_EXSTYLE) as u32;
             let desired = if self.lock && !open {
                 flags | WS_EX_TRANSPARENT
@@ -332,6 +387,21 @@ impl Desk {
             };
             if flags != desired {
                 SetWindowLongW(h, GWL_EXSTYLE, desired as i32);
+            } else if (self.panel_bounds.is_some() || self.surface_bounds.is_some())
+                && self.show
+                && IsWindowVisible(h) != 0
+            {
+                let mut rect = zeroed();
+                if GetWindowRect(h, &mut rect) != 0
+                    && (
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                    ) == (x, y, cw, ch)
+                {
+                    return;
+                }
             }
             SetWindowPos(
                 h,
@@ -411,5 +481,91 @@ fn single_column_panel_can_expand_without_covering_a_whole_4k_monitor() {
             assert_eq!(d.layout_window(area, 1.5, true), expanded);
             assert_eq!(reflow::union(expanded, d.content_bounds(true)), expanded);
         }
+    }
+}
+
+#[test]
+fn editor_passes_through_unused_space_and_keeps_the_pane_interactive() {
+    STRIP.set(Placement {
+        bounds: (-680, 0, 360, 36),
+        ..Default::default()
+    });
+    set_visible_pane(Some((-905, 41, 810, 540)));
+    assert_eq!(hit_test((-500, 20)), HTCLIENT as isize);
+    assert_eq!(hit_test((-950, 50)), HTTRANSPARENT as isize);
+    assert_eq!(hit_test((-500, 39)), HTTRANSPARENT as isize);
+    LOCKED.set(true);
+    assert_eq!(hit_test((-500, 20)), HTTRANSPARENT as isize);
+    assert_eq!(hit_test((-500, 50)), HTCLIENT as isize);
+    LOCKED.set(false);
+    set_visible_pane(None);
+    STRIP.set(Placement::default());
+}
+
+#[test]
+fn left_click_opens_details_but_drag_and_cancel_do_not() {
+    let placement = Placement {
+        bounds: (0, 0, 360, 36),
+        scale: 1.,
+        ..Default::default()
+    };
+    for (distance, released_on_strip, expected) in [
+        (0, true, OPEN_DETAILS),
+        (3, true, OPEN_DETAILS),
+        (0, false, 0),
+        (4, true, 24),
+        (25, false, 24),
+    ] {
+        GRAB.set(Some(Grab {
+            drag: placement.grab((12, 8)),
+            threshold: (4, 4),
+            moved: false,
+        }));
+        drag_to((12 + distance, 8));
+        GRAB.take().unwrap().finish(released_on_strip);
+        assert_eq!(super::take(), expected);
+        PENDING_DRAG.set(None);
+    }
+}
+
+#[test]
+fn rapid_drop_applies_only_the_last_pointer_sample_after_release() {
+    let mut d = Desk::from_config(true, "");
+    let area = Area {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    d.layout_window(area, 1., false);
+    GRAB.set(Some(Grab {
+        drag: d.placement().grab((d.x + 12, d.y + 8)),
+        threshold: (4, 4),
+        moved: false,
+    }));
+    drag_to((2, 400));
+    assert!(grabbed());
+    assert_eq!(super::take(), 0);
+    drag_to((960, 200));
+    drag_to((1919, 1039));
+    assert!(!REQUESTED.get());
+    GRAB.take().unwrap().finish(false);
+    assert_eq!(super::take(), 24);
+    assert!(!grabbed());
+    assert!(d.poll_drag());
+    d.layout_window(area, 1., false);
+    assert_eq!((d.x + d.strip.2, d.y + d.strip.3), (1920, 1040));
+    assert!(!d.poll_drag());
+}
+
+#[test]
+fn display_changes_coalesce_without_overwriting_user_commands() {
+    for code in [OPEN_DETAILS, OPEN_SETTINGS, 24, 30] {
+        send(code);
+        request_display_change();
+        request_display_change();
+        assert_eq!(super::take(), code);
+        assert!(take_display_change());
+        assert!(!take_display_change());
     }
 }

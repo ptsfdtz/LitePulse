@@ -460,7 +460,8 @@ impl Widget {
         if self.tasks.poll(d.mem) {
             redraw = true;
         }
-        let tween = moving || (self.animate_sample && now - self.sample < 212);
+        let reflow = d.advance_reflow(dt, &mut resize);
+        let tween = moving || reflow || (self.animate_sample && now - self.sample < 212);
         if redraw || tween || old != self.open {
             dirty();
             cx.notify()
@@ -511,8 +512,19 @@ fn main() {
                 wide(r"Local\LitePulse.Rust.GPUI.2").as_ptr(),
             );
             if !lock.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                let hw = FindWindowW(std::ptr::null(), wide(TITLE).as_ptr());
-                if !hw.is_null() {
+                eprintln!(
+                    "{}",
+                    tr(
+                        "LitePulse 已在运行。已唤起原窗口，切换到新版本请先从托盘退出。",
+                        "LitePulse is already running. Quit from the system tray before switching versions."
+                    )
+                );
+                // The running instance may have started before a language change.
+                if let Some(hw) = TITLES
+                    .into_iter()
+                    .map(|title| FindWindowW(std::ptr::null(), wide(title).as_ptr()))
+                    .find(|hw| !hw.is_null())
+                {
                     PostMessageW(hw, REVEAL, 0, 0);
                 }
                 return;
@@ -560,7 +572,7 @@ fn main() {
                 copy.borrow_mut().hwnd = win.hwnd.get();
             }
             #[cfg(unix)]
-            window.set_window_title(TITLE);
+            window.set_window_title(window_title());
             cx.new(|cx| Widget::init(copy, window, cx))
         })
         .unwrap();

@@ -199,7 +199,7 @@ impl Desk {
                 wide(if self.test {
                     "LitePulse · GPUI 验证"
                 } else {
-                    TITLE
+                    window_title()
                 })
                 .as_ptr(),
             );

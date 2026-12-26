@@ -718,6 +718,7 @@ impl PlatformTextSystem for NoopTextSystem {
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub(crate) enum AtlasKey {
     Glyph(RenderGlyphParams),
+    GlyphOutline(RenderGlyphParams, u8),
     Svg(RenderSvgParams),
     Image(RenderImageParams),
 }
@@ -739,7 +740,7 @@ impl AtlasKey {
                     AtlasTextureKind::Monochrome
                 }
             }
-            AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
+            AtlasKey::GlyphOutline(..) | AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
             AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
         }
     }

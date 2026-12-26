@@ -75,11 +75,37 @@ impl ShapedLine {
             None,
             &self.decoration_runs,
             &[],
+            None,
             window,
             cx,
         )?;
 
         Ok(())
+    }
+
+    /// Paint a rounded monochrome underlay before drawing this line.
+    /// Its thickness is in logical pixels and does not change the advances.
+    pub fn paint_outline(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        thickness: Pixels,
+        color: Hsla,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        paint_line(
+            origin,
+            &self.layout,
+            line_height,
+            TextAlign::default(),
+            None,
+            &[],
+            &[],
+            Some((color, thickness)),
+            window,
+            cx,
+        )
     }
 
     /// Paint the background of the line to the window.
@@ -147,6 +173,7 @@ impl WrappedLine {
             align_width,
             &self.decoration_runs,
             &self.wrap_boundaries,
+            None,
             window,
             cx,
         )?;
@@ -232,6 +259,7 @@ fn paint_line(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    outline: Option<(Hsla, Pixels)>,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
@@ -425,7 +453,18 @@ fn paint_line(
                     if let Some(y) = run_baseline {
                         position.y = y;
                     }
-                    if glyph.is_emoji {
+                    if let Some((tint, radius)) = outline {
+                        if !glyph.is_emoji {
+                            window.paint_glyph_mask(
+                                position,
+                                run.font_id,
+                                glyph.id,
+                                layout.font_size,
+                                tint,
+                                radius,
+                            )?;
+                        }
+                    } else if glyph.is_emoji {
                         window.paint_emoji(position, run.font_id, glyph.id, layout.font_size)?;
                     } else {
                         window.paint_glyph(

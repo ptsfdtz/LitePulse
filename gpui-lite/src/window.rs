@@ -2964,6 +2964,18 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_glyph_mask(origin, font_id, glyph_id, font_size, color, px(0.))
+    }
+
+    pub(crate) fn paint_glyph_mask(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        thickness: Pixels,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
@@ -2985,15 +2997,29 @@ impl Window {
 
         let raster_bounds = self.text_system().raster_bounds(&params)?;
         if !raster_bounds.is_zero() {
+            // Quantize at quarter-pixel steps so zoom changes can reuse masks.
+            let radius = (thickness.0 * scale_factor * 4.).round().clamp(0., 24.) as u8;
+            let key = if radius == 0 {
+                params.clone().into()
+            } else {
+                crate::AtlasKey::GlyphOutline(params.clone(), radius)
+            };
+            let pad = ScaledPixels(radius.div_ceil(4) as f32);
             let tile = self
                 .sprite_atlas
-                .get_or_insert_with(&params.clone().into(), &mut || {
+                .get_or_insert_with(&key, &mut || {
                     let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                    let (size, bytes) = if radius == 0 {
+                        (size, bytes)
+                    } else {
+                        outline_mask(size, &bytes, radius)
+                    };
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .expect("Callback above only errors or returns Some");
             let bounds = Bounds {
-                origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
+                origin: glyph_origin.map(|px| px.floor() - pad)
+                    + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.content_mask().scale(scale_factor);
@@ -5111,4 +5137,56 @@ pub fn outline(
         border_color: border_color.into(),
         border_style,
     }
+}
+
+// Grow each glyph by an antialiased disc. Only called on a sprite atlas miss.
+// Radius is in quarter device pixels so fractional scales share cache entries.
+fn outline_mask(
+    dimensions: Size<DevicePixels>,
+    alpha: &[u8],
+    radius: u8,
+) -> (Size<DevicePixels>, Vec<u8>) {
+    let pad = i32::from(radius.div_ceil(4));
+    let radius = f32::from(radius) / 4.;
+    let (w, h) = (dimensions.width.0, dimensions.height.0);
+    let out = size(DevicePixels(w + 2 * pad), DevicePixels(h + 2 * pad));
+    let stride = out.width.0 as usize;
+    let mut mask = vec![0; stride * out.height.0 as usize];
+    for dy in -pad..=pad {
+        for dx in -pad..=pad {
+            let delta = radius - ((dx * dx + dy * dy) as f32).sqrt();
+            if delta <= -1. {
+                continue;
+            }
+            let adjustment = (delta * 255.).round() as i32;
+            let start = ((dy + pad) as usize) * stride + (dx + pad) as usize;
+            for (src, dst) in alpha
+                .chunks_exact(w as usize)
+                .zip(mask[start..].chunks_mut(stride))
+            {
+                for (&coverage, pixel) in src.iter().zip(dst) {
+                    if coverage > 0 {
+                        let value = (i32::from(coverage) + adjustment).clamp(0, 255) as u8;
+                        *pixel = (*pixel).max(value);
+                    }
+                }
+            }
+        }
+    }
+    (out, mask)
+}
+
+#[test]
+fn glyph_outline_is_centered_antialiased_and_does_not_grow_empty_pixels() {
+    let pixel = size(DevicePixels(1), DevicePixels(1));
+    let (bounds, mask) = outline_mask(pixel, &[255], 4);
+    assert_eq!(bounds, size(DevicePixels(3), DevicePixels(3)));
+    assert_eq!(mask[1], 255);
+    assert_eq!(mask[4], 255);
+    assert!((1..255).contains(&mask[0]));
+    assert_eq!(mask[0], mask[8]);
+    assert_eq!(mask[1], mask[7]);
+    let (bounds, mask) = outline_mask(pixel, &[0], 5);
+    assert_eq!(bounds, size(DevicePixels(5), DevicePixels(5)));
+    assert!(mask.iter().all(|&alpha| alpha == 0));
 }

@@ -1,35 +1,24 @@
 mod dashboard;
 mod icons;
+mod palette;
 mod settings;
 mod strip;
 
 use super::*;
-use gpui::{Rems, rems};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, PathBuilder, Rems, Rgba, Window, canvas, div, rems, rgb,
+    rgba,
+};
 use icons::{Icon, icon};
 use modules::Metric::*;
+use palette::*;
+pub(crate) const UI_FONT: &str = if cfg!(windows) {
+    "Segoe UI"
+} else {
+    ".SystemUIFont"
+};
 fn unit(n: f32) -> Rems {
     rems(n / 16.)
-}
-use gpui::{Context, Div, FontWeight, MouseButton, PathBuilder, Window, canvas, div, rgb, rgba};
-const INK: u32 = 0xf2f6ff;
-const FAINT: u32 = 0x9caabd;
-const MINT: u32 = 0x62ebc2;
-const BLUE: u32 = 0x8dbbff;
-const GOLD: u32 = 0xffc080;
-const GRID: u32 = 0x2c3544;
-const VIOLET: u32 = 0xc1abff;
-const RED: u32 = 0xff8b98;
-const PANEL: u32 = 0x0d141e;
-const CARD: u32 = 0x17212e;
-const HOVER: u32 = 0x2a3a4e;
-
-fn accent(metric: Metric) -> u32 {
-    match metric {
-        Cpu | CpuTemp | CpuPower | CpuFan | CpuMhz | Down => MINT,
-        Gpu | GpuTemp | GpuPower | GpuFan | GpuMhz | Vram | VramPercent => GOLD,
-        Fps | Frame | Read | Write => VIOLET,
-        Ram | RamGb | Up | SystemTemp | SystemFan => BLUE,
-    }
 }
 fn box_at(x: f32, y: f32, w: f32, h: f32) -> Div {
     div()
@@ -65,22 +54,7 @@ fn row_text(
     bold: bool,
     right: bool,
 ) -> Div {
-    let mut el = box_at(x, y, w, h)
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .font_family(if cfg!(windows) {
-            "Segoe UI"
-        } else {
-            ".SystemUIFont"
-        })
-        .text_size(unit(s))
-        .line_height(unit(h))
-        .text_color(rgb(c))
-        .whitespace_nowrap();
-    el.text_style()
-        .get_or_insert_with(Default::default)
-        .optical_center = Some(true);
+    let mut el = line_box(x, y, w, h, s, c);
     if bold {
         el = el.font_weight(FontWeight::SEMIBOLD)
     }
@@ -89,24 +63,38 @@ fn row_text(
     }
     el.child(t.into())
 }
+
+fn line_box(x: f32, y: f32, w: f32, h: f32, s: f32, c: u32) -> Div {
+    let mut el = box_at(x, y, w, h)
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .font_family(UI_FONT)
+        .text_size(unit(s))
+        .line_height(unit(h))
+        .text_color(rgb(c))
+        .whitespace_nowrap();
+    el.text_style()
+        .get_or_insert_with(Default::default)
+        .optical_center = Some(true);
+    el
+}
 fn bar(x: f32, y: f32, w: f32, h: f32, c: u32) -> Div {
     box_at(x, y, w, h).rounded(unit(h * 0.5)).bg(rgb(c))
 }
-fn fine(x: f32, w: f32, h: f32, t: impl Into<String>, s: f32, c: u32) -> Div {
-    let t = t.into();
-    let mut group = box_at(x, 0., w, h);
-    for (a, b) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
-        group = group.child(row_text(a, b, w, h, t.clone(), s, 0x0a111d, true, false).opacity(0.82))
-    }
-    group.child(row_text(0., 0., w, h, t, s, c, true, false))
-}
 fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
+    plot(h, c, progress, inter, rgba(0))
+}
+
+fn plot(h: [f32; 32], c: u32, progress: f32, inter: f32, outline: Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |rect, _, win, _| {
             let w = f32::from(rect.size.width);
             let height = f32::from(rect.size.height);
-            let mut line = PathBuilder::stroke(px(1.7));
+            let zoom = f32::from(win.rem_size()) / 16.;
+            let mut line = PathBuilder::stroke(px(1.7 * zoom));
+            let mut edge = (outline.a > 0.).then(|| PathBuilder::stroke(px(3.7 * zoom)));
             let mut fill = PathBuilder::fill();
             let level = h.iter().fold(12f32, |a, b| a.max(*b)).min(100.);
             for i in 0..32 {
@@ -118,14 +106,16 @@ fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
                 let p = rect.origin
                     + point(
                         px(i as f32 * w / 31.),
-                        px(height - 2. - (height - 5.) * (v / level).min(1.) * progress),
+                        px(height
+                            - 2. * zoom
+                            - (height - 5. * zoom) * (v / level).min(1.) * progress),
                     );
-                if i == 0 {
-                    line.move_to(p);
-                    fill.move_to(p)
-                } else {
-                    line.line_to(p);
-                    fill.line_to(p)
+                for path in [&mut line, &mut fill].into_iter().chain(edge.iter_mut()) {
+                    if i == 0 {
+                        path.move_to(p);
+                    } else {
+                        path.line_to(p);
+                    }
                 }
             }
             fill.line_to(rect.origin + point(px(w), px(height)));
@@ -133,6 +123,11 @@ fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
             fill.close();
             if let Ok(path) = fill.build() {
                 win.paint_path(path, rgba((c << 8) | 25));
+            }
+            if let Some(edge) = edge
+                && let Ok(path) = edge.build()
+            {
+                win.paint_path(path, outline);
             }
             if let Ok(path) = line.build() {
                 win.paint_path(path, rgb(c));
@@ -143,12 +138,13 @@ fn graph(h: [f32; 32], c: u32, progress: f32, inter: f32) -> impl IntoElement {
 }
 
 // The small strip uses a full ring. Large dials have an opening for the label.
-fn gauge(n: f32, c: u32, dial: bool) -> impl IntoElement {
+fn gauge(n: f32, c: u32, strip: Option<StripColors>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |rect, _, window, _| {
             let width = f32::from(rect.size.width);
             let half = width * 0.5;
+            let dial = strip.is_none();
             let stroke = width * if dial { 0.078 } else { 0.155 };
             let radius = half - stroke * 0.64;
             let center = rect.origin + point(px(half), px(half));
@@ -161,24 +157,30 @@ fn gauge(n: f32, c: u32, dial: bool) -> impl IntoElement {
                 let theta = (start + span * t).to_radians();
                 center + point(px(radius * theta.cos()), px(radius * theta.sin()))
             };
-            for (fraction, color) in [(1., blend(GRID, c, 0.12)), ((n / 100.).clamp(0., 1.), c)] {
-                if fraction <= 0. {
+            let track = strip.map_or_else(|| blend(GRID, c, 0.12), |s| s.track);
+            let outline = strip.map_or(rgba(0), |s| s.outline);
+            for (fraction, color, thickness) in [
+                (1., outline, stroke * 1.65),
+                (1., rgb(track), stroke),
+                ((n / 100.).clamp(0., 1.), rgb(c), stroke),
+            ] {
+                if fraction <= 0. || color.a <= 0. {
                     continue;
                 }
                 let count = (fraction * if dial { 82. } else { 32. }).ceil() as usize;
-                let mut path = PathBuilder::stroke(px(stroke));
+                let mut path = PathBuilder::stroke(px(thickness));
                 path.move_to(at(0.));
                 for i in 1..=count {
                     path.line_to(at(fraction * i as f32 / count as f32));
                 }
                 if let Ok(p) = path.build() {
-                    window.paint_path(p, rgb(color));
+                    window.paint_path(p, color);
                 }
                 if dial {
                     for t in [0., fraction] {
                         let r = px(stroke * 0.5);
                         let bounds = Bounds::new(at(t) - point(r, r), size(px(stroke), px(stroke)));
-                        window.paint_quad(gpui::fill(bounds, rgb(color)).corner_radii(r));
+                        window.paint_quad(gpui::fill(bounds, color).corner_radii(r));
                     }
                 }
             }
@@ -238,26 +240,33 @@ fn key(x: f32, y: f32, kind: Icon, c: u32) -> Div {
 }
 
 fn button(x: f32, y: f32, w: f32, title: impl Into<String>, active: bool) -> Div {
+    let colors = if active {
+        (SELECTED, SELECTED_HOVER, SKY)
+    } else {
+        (CONTROL, HOVER, INK)
+    };
+    colored_button(x, y, w, title, colors)
+}
+
+fn colored_button(
+    x: f32,
+    y: f32,
+    w: f32,
+    title: impl Into<String>,
+    (background, hover, foreground): (u32, u32, u32),
+) -> Div {
     box_at(x, y, w, 30.)
         .rounded(unit(9.))
         .cursor_pointer()
-        .bg(rgb(if active { 0x1c433f } else { 0x202e40 }))
-        .hover(move |style| style.bg(rgb(if active { 0x23554e } else { HOVER })))
-        .child(row_center(
-            0.,
-            0.,
-            w,
-            30.,
-            title,
-            12.5,
-            if active { MINT } else { INK },
-        ))
+        .bg(rgb(background))
+        .hover(move |style| style.bg(rgb(hover)))
+        .child(row_center(0., 0., w, 30., title, 12.5, foreground))
 }
 
 fn brand() -> Div {
     let mut a = box_at(19., 12., 130., 28.);
     for (i, h) in [8., 16., 11., 20.].into_iter().enumerate() {
-        a = a.child(bar(i as f32 * 5., 14. - h * 0.5, 3., h, MINT));
+        a = a.child(bar(i as f32 * 5., 14. - h * 0.5, 3., h, SKY));
     }
     a.child(row_text(
         27.,
@@ -270,6 +279,15 @@ fn brand() -> Div {
         true,
         false,
     ))
+}
+
+fn fine(x: f32, w: f32, h: f32, t: impl Into<String>, s: f32, c: u32) -> Div {
+    let t = t.into();
+    let mut group = box_at(x, 0., w, h);
+    for (a, b) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
+        group = group.child(row_text(a, b, w, h, t.clone(), s, 0x0a111d, true, false).opacity(0.82))
+    }
+    group.child(row_text(0., 0., w, h, t, s, c, true, false))
 }
 
 impl Widget {

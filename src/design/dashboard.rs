@@ -360,7 +360,7 @@ impl Widget {
                 true,
                 true,
             ))
-            .child(box_at(19., 46., 116., 116.).child(gauge(shown * self.progress, color, true)))
+            .child(box_at(19., 46., 116., 116.).child(gauge(shown * self.progress, color, None)))
             .child(row_center(19., 78., 116., 40., percent(shown), 28., INK))
             .child(
                 row_text(19., 117., 116., 22., "占用率", 12., FAINT, false, false).justify_center(),

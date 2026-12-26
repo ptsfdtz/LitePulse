@@ -76,7 +76,7 @@ impl Widget {
                     cell = cell.child(if item.style == Style::Bars {
                         graphic.child(stack(level, c, side))
                     } else {
-                        graphic.child(gauge(level, c, false))
+                        graphic.child(gauge(level, c, Some(StripColors::new(m, false, back))))
                     });
                     tx += side + INDICATOR_GAP as f32;
                 }

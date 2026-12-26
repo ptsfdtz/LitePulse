@@ -6,6 +6,8 @@ use std::{
     task::{Poll, Waker},
 };
 
+#[cfg(windows)]
+mod contrast;
 mod dock;
 use dock::{Dock, Drag as StripDrag, Edge, Placement};
 mod reflow;
@@ -162,6 +164,8 @@ pub struct Desk {
     pub lock: bool,
     pub panel: bool,
     pub ink: InkMode,
+    #[cfg(windows)]
+    pub contrast: contrast::Contrast,
     pub hover: bool,
     pub mem: bool,
     pub alpha: i32,
@@ -277,6 +281,8 @@ impl Desk {
                 2 => InkMode::Dark,
                 _ => InkMode::Auto,
             },
+            #[cfg(windows)]
+            contrast: Default::default(),
             hover: get(9, 1) != 0,
             mem: get(10, 0) != 0,
             scale: 1.,

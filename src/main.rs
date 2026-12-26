@@ -461,6 +461,10 @@ impl Widget {
             redraw = true;
         }
         let reflow = d.advance_reflow(dt, &mut resize);
+        #[cfg(windows)]
+        if resize.is_none() && !reflow && self.motion.v[BACK] == 0. {
+            d.refresh_contrast(now, cx);
+        }
         let tween = moving || reflow || (self.animate_sample && now - self.sample < 212);
         if redraw || tween || old != self.open {
             dirty();

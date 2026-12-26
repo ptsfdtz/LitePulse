@@ -382,11 +382,13 @@ impl Widget {
             .iter()
             .any(|item| item.metric.needs_sensors());
         let details = self.extended && !self.settings;
-        if self.stats.poll(
+        let update = self.stats.poll(
             details,
             sensors,
             details && self.dashboard_view == Dashboard::Sensors,
-        ) {
+        );
+        redraw |= update != StatsUpdate::Idle;
+        if update == StatsUpdate::Sample {
             self.history.record(&self.stats);
             self.previous = previous;
             self.sample = now;
@@ -395,7 +397,6 @@ impl Widget {
                     .items
                     .iter()
                     .any(|item| item.style != Style::Number);
-            redraw = true;
         }
         if !self.settings
             && self.open
@@ -407,11 +408,9 @@ impl Widget {
                         410
                     })
         {
-            self.tasks.refresh(d.mem);
+            self.tasks.refresh();
             self.process = now;
-            redraw = true;
         }
-        #[cfg(unix)]
         if self.tasks.poll(d.mem) {
             redraw = true;
         }

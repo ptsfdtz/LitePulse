@@ -17,7 +17,10 @@ mod nvidia;
 use platform::Sampler;
 use std::{
     collections::HashMap,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -50,7 +53,9 @@ pub(super) struct SensorReport {
 }
 
 type SensorWorker = Worker<(String, bool), SensorReport>;
+const SENSOR_TTL: Duration = Duration::from_secs(3);
 
+#[cfg_attr(test, derive(Default))]
 struct Machine {
     cpu: String,
     model: String,
@@ -137,9 +142,7 @@ pub struct Row {
 pub struct Tasks {
     pub rows: Vec<Row>,
     #[cfg(windows)]
-    prev: HashMap<u32, (u64, u64)>,
-    #[cfg(windows)]
-    old: u64,
+    processes: Option<Worker<(), Option<windows::ProcessSnapshot>>>,
     #[cfg(unix)]
     processes: Option<Worker<(), Vec<Row>>>,
     pub front: String,
@@ -235,29 +238,64 @@ impl Readings {
     }
 }
 
-// Bound the request queue so a slow provider never queues up a burst of old
-// measurements. Optional WMI calls run separately from the strip's counters.
+// One replaceable request per provider. The channel only wakes the worker;
+// a slow provider always picks up the latest requested mode, not the first.
+type Pending<Q, R> = Arc<Mutex<Option<(Q, Sender<R>)>>>;
+
 struct Worker<Q, R> {
-    requests: SyncSender<Q>,
+    pending: Pending<Q, R>,
+    wake: SyncSender<()>,
+    output: Sender<R>,
     results: Receiver<R>,
 }
 
 impl<Q: Send + 'static, R: Send + 'static> Worker<Q, R> {
+    fn channels() -> (Self, Receiver<()>) {
+        let (wake, jobs) = mpsc::sync_channel(1);
+        let (output, results) = mpsc::channel();
+        let worker = Self {
+            pending: Arc::new(Mutex::new(None)),
+            wake,
+            output,
+            results,
+        };
+        (worker, jobs)
+    }
+
     fn new<S: 'static>(
         init: impl FnOnce() -> S + Send + 'static,
         sample: fn(&mut S, Q) -> R,
     ) -> Self {
-        let (requests, jobs) = mpsc::sync_channel(1);
-        let (output, results) = mpsc::channel();
+        let (worker, jobs) = Self::channels();
+        let pending = Arc::downgrade(&worker.pending);
         thread::spawn(move || {
+            if pending.strong_count() == 0 {
+                return;
+            }
             let mut state = init();
-            for job in jobs {
-                if output.send(sample(&mut state, job)).is_err() {
-                    break;
+            for () in jobs {
+                // The owner may have closed while init() or a previous read ran.
+                // Release the slot before entering any slow platform API.
+                let request = pending
+                    .upgrade()
+                    .and_then(|slot| slot.lock().unwrap().take());
+                if let Some((job, reply)) = request {
+                    let _ = reply.send(sample(&mut state, job));
                 }
             }
         });
-        Self { requests, results }
+        worker
+    }
+
+    fn request(&self, job: Q) {
+        *self.pending.lock().unwrap() = Some((job, self.output.clone()));
+        let _ = self.wake.try_send(());
+    }
+
+    fn invalidate(&mut self) {
+        self.pending.lock().unwrap().take();
+        // Even a result already in flight belongs to the old view.
+        (self.output, self.results) = mpsc::channel();
     }
 }
 
@@ -274,6 +312,13 @@ fn rate_history(raw: &mut [[f32; 32]; 2], rates: [Option<f64>; 2]) -> [[f32; 32]
     } else {
         [[0.; 32]; 2]
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatsUpdate {
+    Idle,
+    Inventory,
+    Sample,
 }
 
 pub struct Stats {
@@ -300,6 +345,13 @@ pub struct Stats {
 }
 impl Stats {
     pub fn new() -> Self {
+        Self::with_sampler(
+            platform::machine(),
+            Worker::new(Sampler::new, Sampler::sample),
+        )
+    }
+
+    fn with_sampler(machine: Machine, worker: Worker<(bool, bool), Sample>) -> Self {
         let Machine {
             cpu,
             model,
@@ -307,7 +359,7 @@ impl Stats {
             bios,
             ram,
             cores,
-        } = platform::machine();
+        } = machine;
         Self {
             hist: [[0.; 32]; 3],
             net_hist: [[0.; 32]; 2],
@@ -322,7 +374,7 @@ impl Stats {
             bios,
             ram,
             cores,
-            worker: Worker::new(Sampler::new, Sampler::sample),
+            worker,
             sensors: None,
             extra: None,
             inventory: false,
@@ -334,44 +386,67 @@ impl Stats {
     pub fn sensor_rows(&self) -> &[SensorRow] {
         self.extra
             .as_ref()
-            .filter(|s| s.at.elapsed() < Duration::from_secs(3))
+            .filter(|s| s.at.elapsed() < SENSOR_TTL)
             .map_or(&[], |s| &s.rows)
     }
 
-    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> bool {
+    pub fn poll(&mut self, details: bool, sensors_needed: bool, inventory: bool) -> StatsUpdate {
         let now = Instant::now();
         let sensors_needed = details || sensors_needed;
-        if now >= self.next
-            || (details && !self.details)
-            || (sensors_needed && !self.sensors_needed)
-            || (inventory && !self.inventory)
-        {
-            let _ = self.worker.requests.try_send((details, sensors_needed));
-            if (cfg!(windows) && sensors_needed) || inventory {
+        let mode_changed = details != self.details || sensors_needed != self.sensors_needed;
+        let inventory_mode_changed = inventory != self.inventory;
+        let needs_extra = (cfg!(windows) && sensors_needed) || inventory;
+        if mode_changed {
+            self.worker.invalidate();
+        }
+        if !needs_extra {
+            // Drop the optional provider when neither the strip nor the pane needs it.
+            self.sensors = None;
+            self.extra = None;
+        } else if inventory_mode_changed {
+            if let Some(worker) = &mut self.sensors {
+                worker.invalidate();
+            }
+            self.extra = None;
+        }
+        if now >= self.next || mode_changed || inventory_mode_changed {
+            self.worker.request((details, sensors_needed));
+            if needs_extra {
                 let sensors = self.sensors.get_or_insert_with(platform::sensor_worker);
-                let _ = sensors
-                    .requests
-                    .try_send((self.data.gpu.clone(), inventory));
+                sensors.request((self.data.gpu.clone(), inventory));
             }
             self.next = now + Duration::from_secs(1);
         }
         self.details = details;
         self.sensors_needed = sensors_needed;
         self.inventory = inventory;
+        // Inventory reports can arrive or expire between two main samples.
+        // Repaint the visible list without appending a duplicate history entry.
+        let mut rows_changed = false;
         if let Some(extra) = self
             .sensors
             .as_ref()
             .and_then(|worker| worker.results.try_iter().last())
         {
             self.extra = Some(extra);
+            rows_changed = true;
+        }
+        if self
+            .extra
+            .as_ref()
+            .is_some_and(|s| s.at.elapsed() >= SENSOR_TTL)
+        {
+            self.extra = None;
+            rows_changed = true;
         }
         let Some(mut data) = self.worker.results.try_iter().last() else {
-            return false;
+            return if inventory && rows_changed {
+                StatsUpdate::Inventory
+            } else {
+                StatsUpdate::Idle
+            };
         };
-        if sensors_needed
-            && let Some(extra) = &self.extra
-            && extra.at.elapsed() < Duration::from_secs(3)
-        {
+        if sensors_needed && let Some(extra) = &self.extra {
             data.sensors.supplement(extra.readings);
         }
         self.val = [
@@ -393,13 +468,155 @@ impl Stats {
             h.rotate_left(1);
             h[31] = self.val[i].max(0.);
         }
-        true
+        StatsUpdate::Sample
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_during_initialization_cancels_the_waiting_scan() {
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (ran, scans) = mpsc::channel();
+        let worker = Worker::new(
+            move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                ran
+            },
+            |ran, ()| ran.send(()).unwrap(),
+        );
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.request(());
+        drop(worker);
+        release.send(()).unwrap();
+        assert_eq!(
+            scans.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_slow_provider_runs_only_the_latest_pending_mode() {
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = Worker::new(
+            move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            },
+            |_, mode| mode,
+        );
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.request((true, true));
+        worker.request((false, true));
+        worker.request((false, false));
+        release.send(()).unwrap();
+        assert_eq!(
+            worker.results.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn invalidating_an_in_flight_read_keeps_the_worker_available() {
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let mut worker = Worker::new(
+            move || (started, wait),
+            |(started, wait), id| {
+                if id == 1 {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                }
+                id
+            },
+        );
+        worker.request(1);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.request(2);
+        worker.invalidate();
+        worker.request(3);
+        release.send(()).unwrap();
+        assert_eq!(
+            worker.results.recv_timeout(Duration::from_secs(5)).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn closing_inventory_drops_optional_work_and_keeps_the_strip_updating() {
+        let (worker, _main_jobs) = Worker::channels();
+        let (optional, _extra_jobs) = Worker::channels();
+        let mut stats = Stats::with_sampler(Machine::default(), worker);
+        stats.sensors = Some(optional);
+        let report = || SensorReport {
+            at: Instant::now(),
+            readings: Readings::default(),
+            rows: vec![SensorRow {
+                device: "fixture".into(),
+                label: "test".into(),
+                value: "1".into(),
+            }],
+        };
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Idle);
+        let old_main = stats.worker.output.clone();
+        let old_extra = stats.sensors.as_ref().unwrap().output.clone();
+        old_extra.send(report()).unwrap();
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Inventory);
+        assert_eq!(stats.sensor_rows().len(), 1);
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Idle);
+        stats.extra.as_mut().unwrap().at = Instant::now() - SENSOR_TTL;
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Inventory);
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Idle);
+        assert!(stats.sensor_rows().is_empty());
+        assert_eq!(stats.val, [-1.; 3]);
+        old_extra.send(report()).unwrap();
+        assert_eq!(stats.poll(true, false, true), StatsUpdate::Inventory);
+        stats.next = Instant::now() + Duration::from_secs(60);
+        assert_eq!(stats.poll(false, false, false), StatsUpdate::Idle);
+        assert!(stats.sensors.is_none());
+        assert!(stats.sensor_rows().is_empty());
+        assert!(old_extra.send(report()).is_err());
+        assert!(old_main.send(Sample::default()).is_err());
+        let (mode, reply) = stats.worker.pending.lock().unwrap().take().unwrap();
+        assert_eq!(mode, (false, false));
+        reply
+            .send(Sample {
+                cpu: Some(42.),
+                ..Sample::default()
+            })
+            .unwrap();
+        assert_eq!(stats.poll(false, false, false), StatsUpdate::Sample);
+        assert_eq!(stats.val[0], 42.);
+        assert!(stats.worker.pending.lock().unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn switching_to_overview_replaces_only_the_pending_inventory_read() {
+        let (worker, _main_jobs) = Worker::channels();
+        let (optional, _extra_jobs) = Worker::channels();
+        let mut stats = Stats::with_sampler(Machine::default(), worker);
+        stats.sensors = Some(optional);
+        stats.poll(true, true, true);
+        let old = stats.sensors.as_ref().unwrap().output.clone();
+        stats.poll(true, true, false);
+        assert!(
+            old.send(SensorReport {
+                at: Instant::now(),
+                readings: Readings::default(),
+                rows: vec![],
+            })
+            .is_err()
+        );
+        let supplemental = stats.sensors.as_ref().unwrap();
+        let ((_, inventory), _) = supplemental.pending.lock().unwrap().take().unwrap();
+        assert!(!inventory);
+    }
 
     #[test]
     fn gpu_selection_uses_valid_indices_or_names_only() {

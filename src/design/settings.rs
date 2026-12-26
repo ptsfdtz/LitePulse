@@ -355,6 +355,8 @@ impl Widget {
         match self.settings_page {
             SettingsPage::Layout | SettingsPage::Scene(_) => {}
             SettingsPage::General => return root.child(self.appearance_panel(body, d, cx)),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            SettingsPage::Fans => return root.child(body.child(fan_panel(cx))),
         }
         // During the closing animation the strip can already be returning to
         // the detected scene. Keep the editor showing the profile it edited.
@@ -822,6 +824,29 @@ impl Widget {
             (tr("开机自启动", "Launch at sign-in"), INK)
         };
         let mut actions = panel(410., tr("功能开关", "Behavior"));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if probe::has_multiple_fans() || !fans::assignments().automatic() {
+            let open = box_at(244., 10.5, 122., 30.)
+                .rounded(unit(9.))
+                .bg(rgb(CONTROL))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(row_center(
+                    8.,
+                    0.,
+                    84.,
+                    30.,
+                    tr("风扇配置", "Fans"),
+                    13.,
+                    INK,
+                ))
+                .child(glyph(94., 7., 16., Icon::ChevronRight, BLUE))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.switch_settings(SettingsPage::Fans)),
+                );
+            actions = actions.child(open);
+        }
         let action_rows = [
             (TOGGLE_SMART, tr("智能模式", "Smart mode"), v[SMART], INK),
             (5, tr("显示底板", "Show background"), v[BACK], INK),
@@ -869,6 +894,198 @@ impl Widget {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn fan_panel(cx: &mut Context<Widget>) -> Div {
+    use fans::Role;
+    let channels = probe::fan_channels();
+    let assignments = fans::assignments();
+    let count = channels.len();
+    // Keep the back button and manual reset available even if a device disappears.
+    let back = box_at(18., 12., 106., 30.)
+        .rounded(unit(9.))
+        .bg(rgb(CONTROL))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .cursor_pointer()
+        .child(glyph(10., 7., 16., Icon::Back, BLUE))
+        .child(row_center(
+            29.,
+            0.,
+            70.,
+            30.,
+            tr("返回设置", "Settings"),
+            13.,
+            INK,
+        ))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.switch_settings(SettingsPage::General)),
+        );
+    let mut panel = card(16., 54., 778., 470.)
+        .child(back)
+        .child(bar(142., 18., 1., 18., GRID))
+        .child(row_text(
+            160.,
+            0.,
+            68.,
+            54.,
+            tr("风扇配置", "Fans"),
+            15.,
+            INK,
+            true,
+            false,
+        ))
+        .child(count_badge(230., 16., count))
+        .child(bar(18., 53., 742., 1., GRID));
+    panel = if assignments.automatic() {
+        panel.child(row_text(
+            612.,
+            0.,
+            148.,
+            54.,
+            tr("自动识别", "Auto-detect"),
+            12.5,
+            SKY,
+            true,
+            true,
+        ))
+    } else {
+        panel.child(
+            button(657., 12., 103., tr("恢复自动", "Reset to auto"), false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    fans::choose(None, this.desk.borrow().test);
+                    cx.notify();
+                }),
+            ),
+        )
+    };
+    if count == 0 {
+        return panel.child(row_center(
+            18.,
+            54.,
+            742.,
+            400.,
+            tr("等待风扇读数", "Waiting for fan readings"),
+            13.,
+            FAINT,
+        ));
+    }
+    panel = panel
+        .child(row_text(
+            18.,
+            54.,
+            161.,
+            37.,
+            tr("风扇通道", "Fan channel"),
+            12.5,
+            FAINT,
+            true,
+            false,
+        ))
+        .child(row_text(
+            190.,
+            54.,
+            220.,
+            37.,
+            tr("控制器", "Controller"),
+            12.5,
+            FAINT,
+            true,
+            false,
+        ))
+        .child(row_text(
+            420.,
+            54.,
+            94.,
+            37.,
+            tr("实时转速", "Speed"),
+            12.5,
+            FAINT,
+            true,
+            true,
+        ))
+        .child(row_center(
+            536.,
+            54.,
+            224.,
+            37.,
+            tr("显示用途", "Display as"),
+            12.5,
+            FAINT,
+        ));
+    let step = 52.;
+    let mut list = box_at(0., 91., 778., step * 7.)
+        .id("fan-channels")
+        .line_height(unit(16.))
+        .overflow_y_scroll();
+    for (index, channel) in channels.into_iter().enumerate() {
+        let Some(id) = channel.fan_id else { continue };
+        let current = assignments.role(&id);
+        let device = channel.device.trim_start_matches(probe::builtin_prefix());
+        let mut row = box_at(0., index as f32 * step, 778., step)
+            .child(bar(18., 0., 742., 1., GRID))
+            .child(row_text(
+                18.,
+                0.,
+                161.,
+                step,
+                channel.label,
+                13.,
+                INK,
+                true,
+                false,
+            ))
+            .child(row_text(
+                190., 0., 220., step, device, 12., FAINT, false, false,
+            ))
+            .child(row_text(
+                420.,
+                0.,
+                94.,
+                step,
+                channel.value,
+                13.,
+                INK,
+                true,
+                true,
+            ));
+        for (x, role, label, color) in [
+            (536., Role::Cpu, tr("CPU 风扇", "CPU fan"), SKY),
+            (652., Role::Case, tr("机箱风扇", "Case fan"), BLUE),
+        ] {
+            let active = current == Some(role);
+            let id = id.clone();
+            let control = row_center(
+                x,
+                (step - 30.) / 2.,
+                108.,
+                30.,
+                label,
+                12.5,
+                if active { color } else { INK },
+            )
+            .rounded(unit(8.))
+            .cursor_pointer()
+            .bg(rgb(if active {
+                blend(CARD, color, 0.16)
+            } else {
+                CONTROL
+            }))
+            .hover(move |style| style.bg(rgb(blend(CARD, color, 0.24))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    fans::choose(Some((&id, role)), this.desk.borrow().test);
+                    cx.notify();
+                }),
+            );
+            row = row.child(control);
+        }
+        list = list.child(row);
+    }
+    panel.child(list)
+}
+
 fn window_actions() -> Div {
     let footer = card(16., 439., 778., 85.).child(row_text(
         18.,
@@ -896,6 +1113,15 @@ fn window_actions() -> Div {
         )
         .on_mouse_down(MouseButton::Left, |_, _, _| send(99)),
     )
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn reopening_settings_keeps_the_tab_but_leaves_fan_details() {
+    use SettingsPage::*;
+    assert_eq!(Fans.tab(), General);
+    assert_eq!(General.tab(), General);
+    assert_eq!(Layout.tab(), Layout);
 }
 
 #[test]

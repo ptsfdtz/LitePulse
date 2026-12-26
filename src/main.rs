@@ -127,6 +127,8 @@ enum SettingsPage {
     Layout,
     Scene(Scene),
     General,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Fans,
 }
 
 impl SettingsPage {

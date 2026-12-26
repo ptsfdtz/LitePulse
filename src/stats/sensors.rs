@@ -1,5 +1,6 @@
 //! Optional local WMI providers. COM objects stay on the sampling thread.
 pub(super) use super::Readings;
+use super::{channels::Channels, fans::Role};
 use crate::stats::SensorRow;
 use std::{
     collections::HashMap,
@@ -34,6 +35,7 @@ impl Sensors {
         &mut self,
         gpu_name: &str,
         mut rows: Option<&mut Vec<SensorRow>>,
+        channels: &mut Channels,
     ) -> Readings {
         if !self.initialized {
             return Readings::default();
@@ -54,7 +56,9 @@ impl Sensors {
         }
         self.providers.retain_mut(|p| {
             let start = rows.as_ref().map_or(0, |r| r.len());
-            if let Some(sample) = p.sample(gpu_name, rows.as_deref_mut()) {
+            let mut poll = Channels::default();
+            if let Some(sample) = p.sample(gpu_name, rows.as_deref_mut(), &mut poll) {
+                channels.append(poll);
                 values.supplement(sample);
                 true
             } else {
@@ -199,18 +203,14 @@ impl Provider {
         &mut self,
         gpu_name: &str,
         mut rows: Option<&mut Vec<SensorRow>>,
+        channels: &mut Channels,
     ) -> Option<Readings> {
         if let Some(class) = self.numeric {
             let mut scan = Scan::default();
             let mut found = false;
-            let sql = if rows.is_some() {
-                // Some firmware providers lack the optional RateUnits field.
-                format!("SELECT * FROM {class}")
-            } else {
-                format!(
-                    "SELECT Name, ElementName, CurrentReading, BaseUnits, UnitModifier FROM {class}"
-                )
-            };
+            // RateUnits and DeviceID are optional. Ask for the available fields
+            // so normal sampling and the expanded inventory agree on units.
+            let sql = format!("SELECT * FROM {class}");
             query(&self.service, &sql, |row| {
                 let number = |name| {
                     let v = property(row, name)?;
@@ -226,11 +226,7 @@ impl Provider {
                 ) else {
                     return;
                 };
-                let rate = if rows.is_some() {
-                    number(w!("RateUnits")).unwrap_or(0)
-                } else {
-                    0
-                };
+                let rate = number(w!("RateUnits")).unwrap_or(0);
                 let reading = if rate == 0 {
                     cim_reading(unit, scale, raw)
                 } else {
@@ -239,10 +235,29 @@ impl Provider {
                 if rows.is_none() && reading.is_none() {
                     return;
                 }
-                let names = [w!("Name"), w!("ElementName")].map(|key| string(row, key));
-                if let Some((kind, value)) = reading {
-                    for name in names.iter().flatten() {
-                        found = true;
+                let names = [w!("ElementName"), w!("Name")].map(|key| string(row, key));
+                let provider = if class == "NumericSensor" {
+                    "IPMI"
+                } else {
+                    "DCIM"
+                };
+                let mut fan_id = None;
+                if let Some((kind, value)) = reading
+                    && let Some(name) = names.iter().flatten().find(|n| !n.trim().is_empty())
+                {
+                    found = true;
+                    let key = string(row, w!("DeviceID")).filter(|s| !s.trim().is_empty());
+                    if let Some(key) = key {
+                        // Keep the very same ID if only the elevated OEM
+                        // worker has access to this Dell namespace.
+                        let id = if provider == "DCIM" {
+                            format!("/oem/dell/{key}")
+                        } else {
+                            format!("/wmi/{provider}/{key}")
+                        };
+                        fan_id = channels.add(Source::Board, provider, &id, kind, name, value);
+                    }
+                    if !assigned_fan(kind, &fan_id) {
                         scan.record(Source::Board, kind, &name.to_ascii_lowercase(), value);
                     }
                 }
@@ -252,13 +267,8 @@ impl Provider {
                 {
                     found = true;
                     rows.push(SensorRow {
-                        fan_id: None,
-                        device: if class == "NumericSensor" {
-                            "IPMI"
-                        } else {
-                            "DCIM"
-                        }
-                        .into(),
+                        fan_id,
+                        device: provider.into(),
                         label,
                         value,
                     });
@@ -291,9 +301,9 @@ impl Provider {
             }
         }
         let sql = if rows.is_some() {
-            "SELECT Parent, Name, SensorType, Value FROM Sensor"
+            "SELECT Identifier, Parent, Name, SensorType, Value FROM Sensor"
         } else {
-            "SELECT Parent, Name, SensorType, Value FROM Sensor \
+            "SELECT Identifier, Parent, Name, SensorType, Value FROM Sensor \
              WHERE SensorType='Temperature' OR SensorType='Power' OR SensorType='Fan'"
         };
         query(&self.service, sql, |row| {
@@ -309,13 +319,32 @@ impl Provider {
                 && let Ok(value) = f64::try_from(&value)
             {
                 found = true;
-                scan.add(
-                    &parent,
-                    gpu,
-                    &kind,
-                    &name.to_ascii_lowercase(),
-                    value as f32,
-                );
+                let provider = if self.open_hardware { "OHM" } else { "LHM" };
+                let fan_id = if matches!(kind.as_str(), "Fan" | "Temperature")
+                    && let Some(source) = Scan::source(&parent, gpu)
+                    && (source == Source::Board || kind == "Fan")
+                    && let Some(id) = string(row, w!("Identifier")).filter(|s| !s.is_empty())
+                {
+                    channels.add(
+                        source,
+                        &format!("{provider} · {parent}"),
+                        &format!("/wmi/{provider}/{id}"),
+                        &kind,
+                        &name,
+                        value as f32,
+                    )
+                } else {
+                    None
+                };
+                if !assigned_fan(&kind, &fan_id) {
+                    scan.add(
+                        &parent,
+                        gpu,
+                        &kind,
+                        &name.to_ascii_lowercase(),
+                        value as f32,
+                    );
+                }
                 if let Some(rows) = &mut rows
                     && !name.trim().is_empty()
                     && let Some(value) = monitor_value(&kind, value, self.open_hardware)
@@ -325,9 +354,8 @@ impl Provider {
                         .as_ref()
                         .and_then(|devices| devices.get(&parent))
                         .unwrap_or(&parent);
-                    let provider = if self.open_hardware { "OHM" } else { "LHM" };
                     rows.push(SensorRow {
-                        fan_id: None,
+                        fan_id,
                         device: format!("{provider} · {device}"),
                         label: name,
                         value,
@@ -338,6 +366,13 @@ impl Provider {
         // A namespace may remain registered after its monitor has closed.
         found.then(|| scan.finish())
     }
+}
+
+pub(super) fn assigned_fan(kind: &str, id: &Option<String>) -> bool {
+    kind == "Fan"
+        && id
+            .as_ref()
+            .is_some_and(|id| super::fans::assignments().role(id).is_some())
 }
 
 fn quantity(value: f64, unit: &str) -> String {
@@ -508,6 +543,10 @@ const CPU_FANS: &[&str] = &[
     "cpuopt",
     "cpuoptfan",
     "cpuoptionalfan",
+    "fancpu",
+    "processorfan",
+    "cpu风扇",
+    "处理器风扇",
 ];
 const CASE_FANS: &[&str] = &[
     "system",
@@ -517,8 +556,87 @@ const CASE_FANS: &[&str] = &[
     "chassisfan",
     "chafan",
     "casefan",
+    "fansys",
+    "fansystem",
+    "fanchassis",
+    "系统风扇",
+    "机箱风扇",
 ];
-const GPU_FANS: &[&str] = &["gpu", "gpufan", "gpufanspeed", "fan"];
+const GPU_FANS: &[&str] = &[
+    "gpu",
+    "gpufan",
+    "dgpufan",
+    "vgafan",
+    "fangpu",
+    "fanvga",
+    "graphicsfan",
+    "graphicscardfan",
+    "显卡风扇",
+    "gpu风扇",
+    "独显风扇",
+];
+
+pub(super) fn measured_fan(label: &str) -> bool {
+    ![
+        "%",
+        "target",
+        "control",
+        "pwm",
+        "duty",
+        "limit",
+        "requested",
+        "nominal",
+        "design",
+        "pump",
+        "水泵",
+        "maximum",
+        "minimum",
+        "目标",
+        "上限",
+        "下限",
+        "控制",
+    ]
+    .iter()
+    .any(|word| label.contains(word))
+        && !label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| matches!(s, "max" | "min"))
+}
+
+// A fan index may precede or follow "fan". Only trust a bare "Fan #1"
+// on a GPU device that has already been matched to the selected adapter.
+pub(super) fn fan_role(source: Source, label: &str) -> Option<Role> {
+    if !measured_fan(label) {
+        return None;
+    }
+    let compact = label
+        .trim_start_matches("fan speed sensor:")
+        .replace([' ', '_', '-', '#'], "");
+    let name = compact
+        .trim_end_matches("(rpm)")
+        .trim_end_matches("rpm")
+        .trim_end_matches("speed")
+        .trim_end_matches("转速");
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let before_fan = name
+        .strip_suffix("fan")
+        .map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit()));
+    match source {
+        Source::Cpu | Source::IntelCpu | Source::Board
+            if CPU_FANS.contains(&name) || before_fan == Some("cpu") =>
+        {
+            Some(Role::Cpu)
+        }
+        Source::Board | Source::Gpu
+            if GPU_FANS.contains(&name) || matches!(before_fan, Some("gpu" | "dgpu" | "vga")) =>
+        {
+            Some(Role::Gpu)
+        }
+        Source::Gpu if name == "fan" => Some(Role::Gpu),
+        Source::Board if CASE_FANS.contains(&name) => Some(Role::Case),
+        _ => None,
+    }
+}
 
 fn core_temperature(label: &str) -> bool {
     let label = label.strip_prefix("cpu ").unwrap_or(label);
@@ -576,17 +694,31 @@ impl Scan {
         Self::new(intel_gt)
     }
 
-    fn add(&mut self, parent: &str, gpu: Option<&str>, kind: &str, name: &str, value: f32) {
-        let source = match parent.split('/').nth(1) {
+    fn source(parent: &str, gpu: Option<&str>) -> Option<Source> {
+        Some(match parent.split('/').nth(1) {
             Some("intelcpu") if parent == "/intelcpu/0" => Source::IntelCpu,
             Some("intelcpu" | "amdcpu" | "genericcpu") => Source::Cpu,
-            Some("lpc" | "motherboard" | "mainboard" | "ec" | "embeddedcontroller") => {
-                Source::Board
-            }
+            Some(
+                "lpc"
+                | "motherboard"
+                | "mainboard"
+                | "ec"
+                | "embeddedcontroller"
+                | "embedded-controller"
+                | "acpi"
+                | "superio"
+                | "controller"
+                | "asuswmi",
+            ) => Source::Board,
             _ if gpu == Some(parent) => Source::Gpu,
-            _ => return,
-        };
-        self.record(source, kind, name, value);
+            _ => return None,
+        })
+    }
+
+    fn add(&mut self, parent: &str, gpu: Option<&str>, kind: &str, name: &str, value: f32) {
+        if let Some(source) = Self::source(parent, gpu) {
+            self.record(source, kind, name, value);
+        }
     }
 
     // LHM/OHM WMI types already mean °C, W and RPM. HWiNFO verifies and
@@ -599,7 +731,11 @@ impl Scan {
         let board = source == Source::Board;
         let gpu = source == Source::Gpu;
         let gt = self.intel_gt && source == Source::IntelCpu;
-        let target = match (kind, name.trim()) {
+        let mut label = name.trim();
+        if board && kind == "Temperature" {
+            label = label.trim_start_matches("temperature sensor:").trim();
+        }
+        let target = match (kind, label) {
             ("Temperature", _) if value == 0. || value > 150. => return,
             (
                 "Temperature",
@@ -637,7 +773,27 @@ impl Scan {
             {
                 &mut self.board_cpu
             }
-            ("Temperature", "motherboard" | "mainboard" | "motherboard temperature") if board => {
+            ("Temperature", label)
+                if board
+                    && numbered(
+                        label,
+                        &[
+                            "motherboard",
+                            "mainboard",
+                            "motherboardtemperature",
+                            "motherboardtemp",
+                            "mainboardtemperature",
+                            "mainboardtemp",
+                            "systemboard",
+                            "systemboardtemp",
+                            "systemboardtemperature",
+                            "mbtemp",
+                            "mbtemperature",
+                            "主板",
+                            "主板温度",
+                        ],
+                    ) =>
+            {
                 &mut self.values.system_temp
             }
             ("Temperature", label)
@@ -649,6 +805,8 @@ impl Scan {
                             "systemtemperature",
                             "systemtemp",
                             "boardtemp",
+                            "boardtemperature",
+                            "系统温度",
                             "systin",
                         ],
                     ) =>
@@ -682,10 +840,12 @@ impl Scan {
                 | "gt cores power (graphics)",
             ) if gt => &mut self.gt_power,
             ("Fan", _) if value >= 65535. => return,
-            ("Fan", label) if (board || cpu) && numbered(label, CPU_FANS) => {
-                &mut self.values.cpu_fan
-            }
-            ("Fan", label) if board && numbered(label, CASE_FANS) => &mut self.values.system_fan,
+            ("Fan", label) => match fan_role(source, label) {
+                Some(Role::Cpu) => &mut self.values.cpu_fan,
+                Some(Role::Gpu) => &mut self.values.gpu_fan,
+                Some(Role::Case) => &mut self.values.system_fan,
+                _ => return,
+            },
             ("Temperature", "gpu core" | "gpu temperature" | "gpu core temperature") if gpu => {
                 &mut self.values.gpu_temp
             }
@@ -697,7 +857,6 @@ impl Scan {
                 | "gpu total board power"
                 | "total graphics power",
             ) if gpu => &mut self.values.gpu_power,
-            ("Fan", label) if gpu && numbered(label, GPU_FANS) => &mut self.values.gpu_fan,
             _ => return,
         };
         *target = Some(target.unwrap_or(value).max(value));

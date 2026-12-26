@@ -117,6 +117,28 @@ impl Metric {
                 | SystemFan
         )
     }
+    pub fn title(self, stats: &Stats) -> &'static str {
+        let s = stats.data.sensors;
+        match self {
+            SystemFan if s.system_fan.is_none() && s.dual_fan_mean.is_some() => {
+                tr("双扇均速", "Fan average")
+            }
+            SystemTemp if s.system_temp.is_none() && s.board_near.is_some() => {
+                tr("近区最高温", "Zone max")
+            }
+            _ => self.info().1,
+        }
+    }
+
+    pub fn short_title(self, stats: &Stats) -> &'static str {
+        let s = stats.data.sensors;
+        match self {
+            SystemFan if s.system_fan.is_none() && s.dual_fan_mean.is_some() => "AVG",
+            SystemTemp if s.system_temp.is_none() && s.board_near.is_some() => "MAX",
+            _ => self.info().2,
+        }
+    }
+
     pub fn value(self, stats: &Stats) -> Option<f32> {
         let d = &stats.data;
         let s = d.sensors;
@@ -133,8 +155,8 @@ impl Metric {
             GpuPower => s.gpu_power,
             CpuFan => s.cpu_fan,
             GpuFan => s.gpu_fan,
-            SystemTemp => s.system_temp,
-            SystemFan => s.system_fan,
+            SystemTemp => s.system_temp.or(s.board_near),
+            SystemFan => s.system_fan.or(s.dual_fan_mean),
             Vram => d.vram_used.map(|v| v as f32 / (1 << 30) as f32),
             VramPercent => {
                 Some(100. * d.vram_used? as f32 / d.vram_total.filter(|n| *n > 0)? as f32)
@@ -217,7 +239,8 @@ impl Module {
         let advance = match self.metric {
             Vram | VramPercent => 38,
             Ram | RamGb => 30,
-            Fps | SystemTemp | SystemFan => 24,
+            Fps => 24,
+            SystemTemp | SystemFan => 30, // Allow for MAX and AVG on dual-fan laptops.
             metric if metric.is_rate() => 14,
             Frame => 15,
             _ => 27,

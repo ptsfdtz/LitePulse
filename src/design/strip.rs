@@ -57,11 +57,11 @@ fn strip_text(
     (x, w): (f32, f32),
     h: f32,
     metric: Metric,
+    label: &'static str,
     label_size: f32,
     value: SharedString,
     colors: StripColors,
 ) -> Div {
-    let label = metric.info().2;
     let size = metric.strip_label_size(label_size);
     let ink = canvas(
         |_, _, _| {},
@@ -250,6 +250,7 @@ impl Widget {
                 ),
                 h,
                 m,
+                m.short_title(&self.stats),
                 frame.label_size,
                 m.label(&self.stats).into(),
                 colors,

@@ -281,15 +281,18 @@ impl Widget {
         let context = (tr("前台", "Active"), label(&self.tasks.front));
         #[cfg(unix)]
         let context = (tr("架构", "Arch"), std::env::consts::ARCH);
-        let board_fan = s
-            .data
-            .sensors
-            .system_fan
-            .map(|_| (tr("机箱扇", "Case fan"), SystemFan.label(s)));
+        let board_fan = SystemFan.value(s).map(|_| {
+            let label = if s.data.sensors.system_fan.is_some() {
+                tr("机箱扇", "Case fan")
+            } else {
+                tr("双扇均速", "Fan avg")
+            };
+            (label, SystemFan.label(s))
+        });
         #[cfg(all(windows, target_arch = "x86_64"))]
         let board_fan =
             board_fan.or_else(|| probe::board_fans().map(|rpm| (tr("风扇", "Fan"), rpm)));
-        let board_temp = s.data.sensors.system_temp;
+        let board_temp = SystemTemp.value(s);
         let board = card(410., 52., 384., 116.)
             .child(header(Icon::Board, tr("主板", "Board"), accent(SystemTemp)))
             .child(row_text(
@@ -329,7 +332,11 @@ impl Widget {
                     201.,
                     52.,
                     167.,
-                    tr("温度", "Temp"),
+                    if s.data.sensors.system_temp.is_some() {
+                        tr("温度", "Temp")
+                    } else {
+                        tr("近区最高", "Zone max")
+                    },
                     format!("{temp:.0} °C"),
                     INK,
                 ))
@@ -774,7 +781,7 @@ impl Widget {
                         #[cfg(windows)]
                         fan_id: None,
                         device: label(device).to_owned(),
-                        label: metric.info().1.into(),
+                        label: metric.title(s).into(),
                         value: metric.label(s),
                     });
                 }

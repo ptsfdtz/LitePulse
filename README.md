@@ -26,8 +26,13 @@ LitePulse 目前需要手动更新。在设置中退出程序，保留配置文�
 - 主窗口保持原有权限。内置组件每秒读取 CPU 温度、封装功耗、主板温度和风扇转速。取消 Windows 授权只跳过本次内置采集，其他监控继续运行。下次启动会再次请求授权。
 - 采集器优先使用已有的 PawnIO 驱动。没有 PawnIO 时，授权后会尝试临时加载内置 HAWK 驱动。系统策略不允许或硬件未提供读数时，该项会显示「—」。采集器会在系统 Program Files 下创建独立临时目录，退出时清理。HAWK 由采集库在最后一个使用者关闭时尝试卸载和清理。
 - 风扇优先使用手动选择和传感器提供的明确名称。对于华硕 TUF GAMING B550M-PLUS (WI-FI) 搭配 Nuvoton NCT6798D，仅有编号时按[芯片通道顺序](https://cgit.freebsd.org/src/commit/?id=9c650fb537d53ec396fc8537b2de403553ae3d02)将 `Fan #2` 用作 CPU 风扇、`Fan #1` 用作机箱风扇。实际接线可能不同。停转或未接线都可能报告 0 RPM。
-- 内置采集器检测到多路风扇时，进入 **设置**，点击「功能开关」右侧的 **风扇配置** 按钮打开详情页。对照通道名称和实时转速，点击该行的「CPU 风扇」或「机箱风扇」即可指定用途。再次点击已选用途可取消单项绑定，点击「恢复自动」可清除全部绑定。点击「返回设置」退出详情页。选择保存在 `%LOCALAPPDATA%\MixMeter\fans.ini`，只影响读数显示，不改变风扇转速。
+- 检测到至少一个可配置的通道后，打开 **设置 → 传感器配置**。按来源、通道编号和实时值确认用途，可绑定 CPU 风扇、GPU 风扇、机箱风扇或主板温度。仅在确认测点位置后绑定温度。再次点击取消单项绑定，「恢复自动」清除全部绑定。绑定只影响显示，保存在 `%LOCALAPPDATA%\MixMeter\fans.ini`，选定的通道失联时该项留空。
 - 已经运行 [ESP32 Hardware Monitor](https://github.com/ptsfdtz/esp32-Hardware-Monitor) 的电脑还可以复用其 CPU 温度。仅在其他来源都缺失时读取本机 `%ProgramData%\ESP32HardwareMonitor\temperature.txt` 中 35 秒以内的有效读数，LitePulse 不启动该助手。
+
+**独立系统风扇和主板温度优先。** 没有独立读数时，界面会明确标注以下两种计算值。
+
+- 「双扇均速」（AVG）仅适用于同一控制器在一次采样中上报两路明确的 CPU、GPU 风扇转速。有效的 0 RPM 参与算术平均。缺任一路、通道不明确或手动改绑风扇时停用。
+- 「近区最高温」（MAX）取同一来源 CPU Near 与 DGPU Near 两个测点中的较高值，反映芯片附近的局部温度。
 
 ### Windows 游戏帧率和帧时间
 
@@ -37,7 +42,9 @@ LitePulse 通过 Windows ETW 读取 DXGI 和 Direct3D 9 Present 事件。它同�
 
 LitePulse 不注入游戏、录屏或保存跟踪文件。已运行 RTSS 且有前台应用的新鲜读数时优先沿用该数据。隐藏悬浮窗或退出程序后，内置跟踪会停止。
 
-静态桌面、后台游戏、由其他进程渲染的窗口及未产生上述事件的 Vulkan / OpenGL 游戏可能显示「—」。显示器的 Hz 单独显示。若页面提示跟踪权限不足，当前账户需要具备 [Windows ETW 会话控制权限](https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew)。CPU / 主板的授权仅供独立采集器使用。
+Windows x64 上，若主窗口缺少 [ETW 会话控制权限](https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew)，LitePulse 会请求已获授权的独立采集器跟踪前台进程。主窗口保持普通权限，采集器自行选择前台进程，通过本地单向管道返回测量结果。取消采集器授权后仍可使用 RTSS 和主窗口本身能访问的数据。
+
+静态桌面、后台游戏、由其他进程渲染的窗口及未产生上述事件的 Vulkan / OpenGL 游戏可能显示「—」。显示器的 Hz 单独显示。
 
 ## 编译和运行
 
@@ -175,7 +182,7 @@ LITEPULSE_GPU=Radeon ./target/release/litepulse
 | `src/stats.rs` | 后台采样、历史曲线、速率计算和显卡选择 |
 | `src/stats/windows.rs`、`gpu.rs`、`pdh.rs`、`performance.rs` | Windows 性能计数器、处理器、磁盘和显卡 |
 | `src/stats/hwinfo.rs`、`sensors.rs`、`coretemp.rs` | Windows 可选传感器 |
-| `src/stats/frames.rs`、`present.rs` | Windows 前台应用帧率、帧时间与 RTSS 兼容 |
+| `src/stats/frames.rs`、`present.rs`、`frame_relay.rs` | Windows 前台应用帧率、帧时间、授权采集器与 RTSS 兼容 |
 | `windows-sensors/`、`src/stats/probe.rs`、`fans.rs`、`esp32.rs` | 内置 CPU 与主板采集、风扇绑定和 ESP32 温度兼容 |
 | `src/stats/igcl.rs`、`adl.rs`、`storage.rs` | Windows 显卡驱动和磁盘温度 |
 | `src/stats/unix.rs`、`linux.rs`、`linux/`、`macos.rs` | Linux 和 macOS 采样 |

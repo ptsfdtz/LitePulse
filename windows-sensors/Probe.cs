@@ -35,7 +35,7 @@ internal static class Probe
         {
             Guid id;
             if (args.Length != 2 || !Guid.TryParseExact(args[1], "N", out id)) return 2;
-            if (args[0] != "pawnio" && args[0] != "hawk" && args[0] != "check") return 2;
+            if (args[0] != "pawnio" && args[0] != "hawk" && args[0] != "check" && args[0] != "pawnio-test") return 2;
             // This channel can only send sensor values. Never give a pipe
             // server the ability to impersonate the elevated worker.
             using (var pipe = new NamedPipeClientStream(".", "LitePulse-" + id.ToString("N"),
@@ -61,14 +61,29 @@ internal static class Probe
                 if (name.EndsWith(".dll")) Assembly.Load(Path.GetFileNameWithoutExtension(name));
             return Send(output, "READY") ? 0 : 1;
         }
+        var providers = mode == "pawnio-test" ? new Provider[0] : new[] {
+            new Provider("Lenovo sensors", Legion.Collect),
+            new Provider("OEM sensors", Oem.Collect),
+            new Provider("Thermal zones", IntelZones.Collect)
+        };
+        bool opened = false;
         try
         {
-            pc.Open();
-            for (int empty = 0; empty < 5; )
+            // Firmware sources can still work if the hardware driver is unavailable.
+            try { pc.Open(); opened = true; }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); }
+            for (int empty = 0; empty < 10; )
             {
                 var frame = new StringBuilder();
-                foreach (IHardware device in pc.Hardware)
-                    Read(device, device.HardwareType == HardwareType.Cpu ? "CPU" : "Board", frame);
+                if (opened)
+                {
+                    foreach (IHardware device in pc.Hardware)
+                    {
+                        try { Read(device, device.HardwareType == HardwareType.Cpu ? "CPU" : "Board", frame); }
+                        catch (Exception e) { Console.Error.WriteLine(e.Message); }
+                    }
+                }
+                foreach (var provider in providers) provider.AppendTo(frame);
                 if (frame.Length == 0) empty++;
                 else empty = 0;
                 if (!Send(output, frame.ToString())) return 0;
@@ -84,11 +99,6 @@ internal static class Probe
         byte[] data = Encoding.UTF8.GetBytes(frame + "\r\n");
         try { output.Write(data, 0, data.Length); return true; }
         catch (IOException) { return false; } // the widget closed the pipe
-    }
-
-    static string Field(string value)
-    {
-        return value.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Replace('|', ' ');
     }
 
     static void Read(IHardware device, string source, StringBuilder frame)
@@ -114,11 +124,14 @@ internal static class Probe
                 continue;
             if (sensor.SensorType == SensorType.Power && (value <= 0 || value > 5000))
                 continue;
-            if (frame.Length > 48000) break;
+            if (frame.Length > 32000) break;
+            string id = sensor.Identifier.ToString();
+            if (!Provider.ValidField(device.Name) || !Provider.ValidField(id) ||
+                !Provider.ValidField(sensor.Name)) continue;
             if (frame.Length > 0) frame.Append('|');
-            frame.Append(source).Append('\t').Append(Field(device.Name)).Append('\t')
-                 .Append(Field(sensor.Identifier.ToString())).Append('\t')
-                 .Append(sensor.SensorType).Append('\t').Append(Field(sensor.Name)).Append('\t')
+            frame.Append(source).Append('\t').Append(device.Name).Append('\t')
+                 .Append(id).Append('\t')
+                 .Append(sensor.SensorType).Append('\t').Append(sensor.Name).Append('\t')
                  .Append(value.Value.ToString("R", CultureInfo.InvariantCulture));
         }
         foreach (IHardware child in device.SubHardware) Read(child, source, frame);

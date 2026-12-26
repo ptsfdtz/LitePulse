@@ -8,6 +8,8 @@ use crate::wide;
 use std::{collections::HashMap, mem::*, ptr::null_mut, time::Instant};
 #[path = "adl.rs"]
 mod adl;
+#[path = "channels.rs"]
+mod channels;
 #[path = "coretemp.rs"]
 mod coretemp;
 #[path = "esp32.rs"]
@@ -469,14 +471,15 @@ fn additional(
     (gpu, inventory): (String, bool),
 ) -> super::SensorReport {
     let mut rows = Vec::new();
-    let wmi = provider.sample(&gpu, inventory.then_some(&mut rows));
-    let mut extra = hwinfo::sample(&gpu, inventory.then_some(&mut rows));
+    let mut channels = channels::Channels::default();
+    let wmi = provider.sample(&gpu, inventory.then_some(&mut rows), &mut channels);
+    let mut extra = hwinfo::sample(&gpu, inventory.then_some(&mut rows), &mut channels);
     extra.supplement(wmi);
     if inventory || extra.cpu_temp.is_none() || extra.cpu_power.is_none() {
         extra.supplement(coretemp::sample(inventory.then_some(&mut rows)));
     }
     #[cfg(target_arch = "x86_64")]
-    probe::supplement(&mut extra, inventory.then_some(&mut rows));
+    probe::supplement(&mut extra, &gpu, inventory.then_some(&mut rows), channels);
     if extra.cpu_temp.is_none()
         && let Some(t) = esp32::cpu_temperature()
     {

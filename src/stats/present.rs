@@ -199,17 +199,18 @@ impl Trace {
                 return Err(GetLastError());
             }
         }
-        // Only the primary widget runs this monitor. Scope its stable name and
-        // GUID to the logon session so another user's trace is never stopped.
-        let scope = if cfg!(test) {
-            format!("Test.{}", std::process::id())
+        // The elevated sensor worker can overlap the primary
+        // widget. Never reclaim someone else's live session in that case.
+        let isolated = cfg!(test) || std::env::args_os().skip(1).any(|a| a == "--sensor-worker");
+        let scope = if isolated {
+            format!("Process.{}", std::process::id())
         } else {
             desktop.to_string()
         };
         let mut name = crate::wide(&format!("LitePulse.Present.{scope}"));
         let guid = GUID::from_u128(
             0x96b2519c_76ca_43b4_b63f_7b4200000000
-                | if cfg!(test) {
+                | if isolated {
                     (1u128 << 32) | std::process::id() as u128
                 } else {
                     desktop as u128

@@ -41,6 +41,9 @@ pub(crate) struct Readings {
     pub gpu_fan: Option<f32>,
     pub system_fan: Option<f32>,
     pub system_temp: Option<f32>,
+    // Keep derived laptop readings separate from actual board headers.
+    pub dual_fan_mean: Option<f32>,
+    pub board_near: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +252,8 @@ impl Readings {
         self.gpu_fan = self.gpu_fan.or(extra.gpu_fan);
         self.system_temp = self.system_temp.or(extra.system_temp);
         self.system_fan = self.system_fan.or(extra.system_fan);
+        self.dual_fan_mean = self.dual_fan_mean.or(extra.dual_fan_mean);
+        self.board_near = self.board_near.or(extra.board_near);
         self.cpu_power = self.cpu_power.or(extra.cpu_power);
         self.gpu_power = self.gpu_power.or(extra.gpu_power);
     }
@@ -490,8 +495,12 @@ impl Stats {
         {
             activity.app = previous.app;
         }
-        if sensors_needed && let Some(extra) = &self.extra {
-            data.sensors.supplement(extra.readings);
+        if sensors_needed {
+            let extra = self.extra.as_ref().map(|r| r.readings).unwrap_or_default();
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            fans::merge(&mut data.sensors, extra);
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            data.sensors.supplement(extra);
         }
         self.val = [
             data.cpu.unwrap_or(-1.),

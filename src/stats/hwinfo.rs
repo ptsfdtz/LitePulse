@@ -1,5 +1,8 @@
 //! Optional HWiNFO SM2 shared memory. Only copy while holding the writer's mutex.
-use super::sensors::{Readings, Scan, Source, known_igpu, model_key};
+use super::{
+    channels::Channels,
+    sensors::{Readings, Scan, Source, assigned_fan, known_igpu, model_key},
+};
 use crate::{stats::SensorRow, wide};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
@@ -7,13 +10,17 @@ use windows_sys::Win32::{
     System::{Diagnostics::Debug::ReadProcessMemory, Memory::*, Threading::*},
 };
 
-pub(super) fn sample(gpu_name: &str, rows: Option<&mut Vec<SensorRow>>) -> Readings {
+pub(super) fn sample(
+    gpu_name: &str,
+    rows: Option<&mut Vec<SensorRow>>,
+    channels: &mut Channels,
+) -> Readings {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     snapshot()
-        .and_then(|data| parse(&data, gpu_name, now, rows))
+        .and_then(|data| parse_poll(&data, gpu_name, now, rows, channels))
         .unwrap_or_default()
 }
 
@@ -166,34 +173,40 @@ fn channel(groups: &std::slice::ChunksExact<'_, u8>, row: &[u8]) -> Option<Senso
 // Motherboard groups frequently use the board model followed by the
 // monitoring chip or embedded controller, rather than "Motherboard".
 fn board(group: &str) -> bool {
-    matches!(group, "system" | "system sensors")
-        || group
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| {
-                matches!(
-                    part,
-                    "board"
-                        | "motherboard"
-                        | "mainboard"
-                        | "nuvoton"
-                        | "ite"
-                        | "fintek"
-                        | "winbond"
-                        | "ec"
-                        | "superio"
-                )
-            })
+    matches!(
+        group,
+        "system" | "system sensors" | "acpi" | "acpi thermal zones" | "acpi thermal zone"
+    ) || group
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            matches!(
+                part,
+                "board"
+                    | "motherboard"
+                    | "mainboard"
+                    | "nuvoton"
+                    | "ite"
+                    | "fintek"
+                    | "winbond"
+                    | "ec"
+                    | "lpc"
+                    | "dptf"
+                    | "esif"
+                    | "superio"
+            )
+        })
         || group.contains("embedded controller")
         || group.contains("super i/o")
 }
 
 // SM2 uses packed little-endian records. Version 2 appends UTF-8 display
 // strings, so use the declared strides and the original English names.
-fn parse(
+fn parse_poll(
     data: &[u8],
     gpu_name: &str,
     now: u64,
     inventory: Option<&mut Vec<SensorRow>>,
+    channels: &mut Channels,
 ) -> Option<Readings> {
     if !matches!(data.get(..4)?, b"SiWH" | b"HWiS") || !matches!(word(data, 4)?, 1 | 2) {
         return None;
@@ -215,6 +228,8 @@ fn parse(
     let header = if word(data, 8)? == 0 { 44 } else { 48 };
     let (groups, end) = section(20, 264, header)?;
     let (rows, _) = section(32, 316, end)?;
+    let raw_groups = groups.clone();
+    let mut poll = Channels::default();
     let inventory = inventory.map(|out| (out, groups.clone(), rows.clone()));
     let groups: Vec<_> = groups.map(|g| string(&g[8..136])).collect();
     let key = model_key(gpu_name);
@@ -276,8 +291,17 @@ fn parse(
             continue;
         }
         let index = word(row, 4)?;
-        let Some(source) = *sources.get(index)? else {
-            continue;
+        let source = match *sources.get(index)? {
+            Some(source) => source,
+            // An OEM group may be named only by its model. Keep its RPM
+            // channels available without promoting unrelated temperatures.
+            None if kind == 3
+                && !is_gpu(&groups[index])
+                && !groups[index].starts_with("cpu [#") =>
+            {
+                Source::Board
+            }
+            None => continue,
         };
         let label = string(&row[12..140]);
         // v2 supplies a UTF-8 unit. v1 may encode the degree sign as ANSI 0xb0.
@@ -304,7 +328,24 @@ fn parse(
             }
             _ => continue,
         };
-        scan.record(source, kind, &label, v);
+        let id = if kind == "Fan" || (kind == "Temperature" && source == Source::Board) {
+            let group = raw_groups.clone().nth(index)?;
+            // The group index changes when hardware is added. SM2 exposes a
+            // stable sensor ID + instance and a reading ID within that group.
+            let key = format!(
+                "/hwinfo/{:x}/{}/{}",
+                word(group, 0)?,
+                word(group, 4)?,
+                word(row, 8)?
+            );
+            let device = format!("HWiNFO · {}", display_name(group, 8, 264));
+            poll.add(source, &device, &key, kind, &display_name(row, 12, 316), v)
+        } else {
+            None
+        };
+        if !assigned_fan(kind, &id) {
+            scan.record(source, kind, &label, v);
+        }
     }
     // No inventory is published if validation of a subsequent record failed.
     // The cap applies only to the list, never to the primary sensor scan.
@@ -314,12 +355,22 @@ fn parse(
                 .take(MAX_CHANNELS),
         );
     }
+    channels.append(poll);
     Some(scan.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(
+        data: &[u8],
+        gpu: &str,
+        now: u64,
+        rows: Option<&mut Vec<SensorRow>>,
+    ) -> Option<Readings> {
+        parse_poll(data, gpu, now, rows, &mut Channels::default())
+    }
 
     fn mapping(groups: &[&str], rows: &[(u8, u8, &str, &str, f64)]) -> Vec<u8> {
         let start = 48 + groups.len() * 392;

@@ -3,6 +3,11 @@
 use crate::tr;
 #[path = "present.rs"]
 mod present;
+#[cfg(target_arch = "x86_64")]
+#[path = "frame_relay.rs"]
+mod relay;
+#[cfg(target_arch = "x86_64")]
+pub(super) use relay::{receive, serve};
 #[path = "renderers.rs"]
 mod renderers;
 use crate::stats::Worker;
@@ -73,6 +78,46 @@ struct Monitor {
     targets: Targets,
 }
 
+type Measurement = Result<Option<present::Reading>, u32>;
+
+impl Monitor {
+    fn measure(&mut self, pid: u32) -> Measurement {
+        if let Some((code, at)) = self.error {
+            if at.elapsed() < Duration::from_secs(15) {
+                return Err(code);
+            }
+            self.error = None;
+        }
+        let result = (|| {
+            if self.trace.is_none() {
+                self.trace = Some(present::Trace::start()?);
+            }
+            self.trace
+                .as_mut()
+                .unwrap()
+                .sample(self.targets.update(pid))
+        })();
+        if let Err(code) = result {
+            self.trace = None;
+            self.error = Some((code, Instant::now()));
+        }
+        result
+    }
+
+    fn pause(&mut self) {
+        self.trace = None;
+        #[cfg(target_arch = "x86_64")]
+        relay::pause();
+    }
+}
+
+fn foreground() -> (windows_sys::Win32::Foundation::HWND, u32) {
+    let window = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    (window, pid)
+}
+
 static MONITOR: std::sync::LazyLock<Mutex<Monitor>> = std::sync::LazyLock::new(Mutex::default);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +126,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn watch_frames(enabled: bool) {
     if ENABLED.swap(enabled, Ordering::AcqRel) && !enabled {
         *MONITOR.lock().unwrap() = Monitor::default();
+        #[cfg(target_arch = "x86_64")]
+        relay::pause();
     }
 }
 
@@ -89,66 +136,47 @@ pub(super) fn sample(sample: &mut crate::stats::Sample) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
     }
-    let foreground = unsafe { GetForegroundWindow() };
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    let (window, pid) = foreground();
     sample.frame_status = tr("等待前台 DirectX 画面", "Waiting for DirectX frames");
     if pid == 0 || pid == std::process::id() {
-        monitor.trace = None;
+        monitor.pause();
         return;
     }
     let reading = if let Some((fps, ms)) = rtss(pid) {
-        monitor.trace = None;
+        monitor.pause();
         Some((fps, ms, "RTSS", pid))
     } else {
-        if monitor
-            .error
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(15))
-        {
-            monitor.error = None;
-        }
-        if monitor.trace.is_none() && monitor.error.is_none() {
-            match present::Trace::start() {
-                Ok(trace) => monitor.trace = Some(trace),
-                Err(code) => monitor.error = Some((code, Instant::now())),
+        let result = monitor.measure(pid);
+        #[cfg(target_arch = "x86_64")]
+        let result = relay::fallback(pid, result);
+        match result {
+            Ok(Some(frame)) => {
+                let source = if frame.pid == pid {
+                    tr("DirectX 提交帧率", "DirectX frame submissions")
+                } else {
+                    tr("DirectX · GPU 子进程", "DirectX · GPU child process")
+                };
+                Some((frame.fps, Some(frame.ms), source, frame.pid))
+            }
+            Ok(None) => None,
+            Err(code) => {
+                sample.frame_status = if code == ERROR_ACCESS_DENIED {
+                    tr(
+                        "缺少 Windows 跟踪权限",
+                        "Windows tracing permission required",
+                    )
+                } else {
+                    tr(
+                        "Windows 帧率跟踪不可用",
+                        "Windows frame tracking unavailable",
+                    )
+                };
+                None
             }
         }
-        let mut reading = None;
-        let Monitor { trace, targets, .. } = &mut *monitor;
-        if let Some(trace) = trace {
-            match trace.sample(targets.update(pid)) {
-                Ok(Some(frame)) => {
-                    let source = if frame.pid == pid {
-                        tr("DirectX 提交帧率", "DirectX frame submissions")
-                    } else {
-                        tr("DirectX · GPU 子进程", "DirectX · GPU child process")
-                    };
-                    reading = Some((frame.fps, Some(frame.ms), source, frame.pid));
-                }
-                Ok(None) => {}
-                Err(code) => {
-                    monitor.error = Some((code, Instant::now()));
-                    monitor.trace = None;
-                }
-            }
-        }
-        if let Some((code, _)) = monitor.error {
-            sample.frame_status = if code == ERROR_ACCESS_DENIED {
-                tr(
-                    "缺少 Windows 跟踪权限",
-                    "Windows tracing permission required",
-                )
-            } else {
-                tr(
-                    "Windows 帧率跟踪不可用",
-                    "Windows frame tracking unavailable",
-                )
-            };
-        }
-        reading
     };
     if let Some((fps, ms, source, renderer)) = reading
-        && foreground == unsafe { GetForegroundWindow() }
+        && window == unsafe { GetForegroundWindow() }
     {
         sample.fps = Some(fps);
         sample.frame_ms = ms;

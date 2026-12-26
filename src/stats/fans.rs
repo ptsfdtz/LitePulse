@@ -1,4 +1,4 @@
-//! Explicit choices, named headers and model-specific fan channel inference.
+//! Manual sensor assignments, named headers and model-specific fan inference.
 use super::sensors::{Scan, Source};
 use crate::stats::Readings;
 use std::{
@@ -10,14 +10,41 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Cpu,
+    Gpu,
     Case,
+    Board,
 }
 
+#[derive(Clone)]
 pub(super) struct Channel {
     pub id: String,
     pub source: Source,
     pub label: String,
     pub rpm: f32,
+}
+
+#[derive(Clone)]
+pub(super) struct Temperature {
+    pub id: String,
+    pub value: f32,
+}
+
+// Preserve existing fan identifiers. A controller may reuse a channel number
+// for a temperature, so give temperatures their own namespace in fans.ini.
+const TEMP_PREFIX: &str = "temp:";
+
+pub(super) fn temperature_id(id: &str) -> String {
+    format!("{TEMP_PREFIX}{id}")
+}
+
+pub(crate) fn roles(id: &str) -> &'static [Role] {
+    if id.is_empty() || id == TEMP_PREFIX || id.chars().any(char::is_control) {
+        &[]
+    } else if id.starts_with(TEMP_PREFIX) {
+        &[Role::Board]
+    } else {
+        &[Role::Cpu, Role::Gpu, Role::Case]
+    }
 }
 
 // The NCT6798D reports SYSFANIN first and CPUFANIN second. This is the
@@ -43,22 +70,32 @@ static TUF_HEADERS: LazyLock<bool> = LazyLock::new(|| {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Assignments {
     cpu: Option<String>,
+    gpu: Option<String>,
     case: Option<String>,
+    board: Option<String>,
 }
 
 impl Assignments {
     pub(crate) fn role(&self, id: &str) -> Option<Role> {
         if self.cpu.as_deref() == Some(id) {
             Some(Role::Cpu)
+        } else if self.gpu.as_deref() == Some(id) {
+            Some(Role::Gpu)
         } else if self.case.as_deref() == Some(id) {
             Some(Role::Case)
+        } else if self.board.as_deref() == Some(id) {
+            Some(Role::Board)
         } else {
             None
         }
     }
 
     pub(crate) fn automatic(&self) -> bool {
-        self.cpu.is_none() && self.case.is_none()
+        *self == Self::default()
+    }
+
+    pub(super) fn gpu_selected(&self) -> bool {
+        self.gpu.is_some()
     }
 
     // Clicking a selected role releases just that role. Reset also releases
@@ -72,17 +109,21 @@ impl Assignments {
     }
 
     fn set(&mut self, id: &str, role: Option<Role>) {
-        if id.is_empty() || id.chars().any(char::is_control) {
+        if role.is_some_and(|role| !roles(id).contains(&role)) {
             return;
         }
         match self.role(id) {
             Some(Role::Cpu) => self.cpu = None,
+            Some(Role::Gpu) => self.gpu = None,
             Some(Role::Case) => self.case = None,
+            Some(Role::Board) => self.board = None,
             None => {}
         }
         match role {
             Some(Role::Cpu) => self.cpu = Some(id.to_owned()),
+            Some(Role::Gpu) => self.gpu = Some(id.to_owned()),
             Some(Role::Case) => self.case = Some(id.to_owned()),
+            Some(Role::Board) => self.board = Some(id.to_owned()),
             None => {}
         }
     }
@@ -92,7 +133,9 @@ impl Assignments {
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("cpu", id)) => result.set(id, Some(Role::Cpu)),
+                Some(("gpu", id)) => result.set(id, Some(Role::Gpu)),
                 Some(("case", id)) => result.set(id, Some(Role::Case)),
+                Some(("board", id)) => result.set(id, Some(Role::Board)),
                 _ => {}
             }
         }
@@ -101,33 +144,58 @@ impl Assignments {
 
     fn encode(&self) -> String {
         format!(
-            "cpu={}\ncase={}\n",
+            "cpu={}\ncase={}\ngpu={}\nboard={}\n",
             self.cpu.as_deref().unwrap_or_default(),
-            self.case.as_deref().unwrap_or_default()
+            self.case.as_deref().unwrap_or_default(),
+            self.gpu.as_deref().unwrap_or_default(),
+            self.board.as_deref().unwrap_or_default()
         )
     }
 
-    fn apply(&self, readings: &mut Readings, channels: &[Channel]) {
+    fn apply(&self, readings: &mut Readings, channels: &[Channel], temperatures: &[Temperature]) {
         let mut automatic = Scan::default();
-        let (mut cpu, mut case) = (None, None);
+        let mut selected = Readings::default();
         for channel in channels {
             if !(0.0..65535.).contains(&channel.rpm) {
                 continue;
             }
             match self.role(&channel.id) {
-                Some(Role::Cpu) => cpu = Some(channel.rpm),
-                Some(Role::Case) => case = Some(channel.rpm),
+                Some(Role::Cpu) => selected.cpu_fan = Some(channel.rpm),
+                Some(Role::Gpu) => selected.gpu_fan = Some(channel.rpm),
+                Some(Role::Case) => selected.system_fan = Some(channel.rpm),
+                Some(Role::Board) => continue,
                 None => automatic.record(channel.source, "Fan", &channel.label, channel.rpm),
             }
         }
-        // Only unassigned channels may contribute to automatic detection.
-        // A missing manual selection stays unavailable until its ID reappears.
+        if let Some(id) = &self.board {
+            selected.system_temp = temperatures
+                .iter()
+                .find(|t| t.id == *id && t.value > 0. && t.value <= 150.)
+                .map(|t| t.value);
+        }
         readings.supplement(automatic.finish());
+        self.override_selected(readings, &selected);
+    }
+
+    // Keep the same precedence when the sensor worker's sample is combined
+    // with native readings. A missing selection stays unavailable until its
+    // ID reappears, even if a different source offers the same metric.
+    fn override_selected(&self, readings: &mut Readings, selected: &Readings) {
         if self.cpu.is_some() {
-            readings.cpu_fan = cpu;
+            readings.cpu_fan = selected.cpu_fan;
+        }
+        if self.gpu.is_some() {
+            readings.gpu_fan = selected.gpu_fan;
         }
         if self.case.is_some() {
-            readings.system_fan = case;
+            readings.system_fan = selected.system_fan;
+        }
+        if self.cpu.is_some() || self.gpu.is_some() || self.case.is_some() {
+            readings.dual_fan_mean = None;
+        }
+        if self.board.is_some() {
+            readings.system_temp = selected.system_temp;
+            readings.board_near = None;
         }
     }
 
@@ -168,6 +236,14 @@ pub(crate) fn assignments() -> Assignments {
     ASSIGNMENTS.lock().unwrap().clone()
 }
 
+pub(crate) fn merge(readings: &mut Readings, extra: Readings) {
+    readings.supplement(extra);
+    ASSIGNMENTS
+        .lock()
+        .unwrap()
+        .override_selected(readings, &extra);
+}
+
 pub(crate) fn choose(choice: Option<(&str, Role)>, test: bool) {
     let mut assignments = ASSIGNMENTS.lock().unwrap();
     assignments.choose(choice);
@@ -181,9 +257,9 @@ pub(crate) fn choose(choice: Option<(&str, Role)>, test: bool) {
     }
 }
 
-pub(super) fn apply(readings: &mut Readings, channels: &[Channel]) {
+pub(super) fn apply(readings: &mut Readings, channels: &[Channel], temperatures: &[Temperature]) {
     let assignments = ASSIGNMENTS.lock().unwrap();
-    assignments.apply(readings, channels);
+    assignments.apply(readings, channels, temperatures);
     if *TUF_HEADERS {
         assignments.infer_tuf(readings, channels);
     }
@@ -242,7 +318,7 @@ mod tests {
         ];
         let resolve = |map: &Assignments, fans: &[Channel]| {
             let mut r = Readings::default();
-            map.apply(&mut r, fans);
+            map.apply(&mut r, fans, &[]);
             map.infer_tuf(&mut r, fans);
             r
         };
@@ -295,16 +371,17 @@ mod tests {
         map.apply(
             &mut readings,
             &[channel(B, "fan #2", 0.), channel(A, "fan #1", 1234.)],
+            &[],
         );
         assert_eq!(readings.cpu_fan, Some(1234.));
         assert_eq!(readings.system_fan, Some(0.));
-        map.apply(&mut readings, &[]);
+        map.apply(&mut readings, &[], &[]);
         assert_eq!(readings.cpu_fan, None);
         assert_eq!(readings.system_fan, None);
         map.set(B, None);
         readings.system_fan = Some(512.);
         for value in [f32::NAN, f32::INFINITY, -1., 65535.] {
-            map.apply(&mut readings, &[channel(A, "fan #1", value)]);
+            map.apply(&mut readings, &[channel(A, "fan #1", value)], &[]);
             assert_eq!(readings.cpu_fan, None);
             assert_eq!(readings.system_fan, Some(512.));
         }
@@ -316,7 +393,7 @@ mod tests {
         let channels = [channel(A, "cpu fan", 1320.), channel(B, "cpu fan #2", 0.)];
         let sample = |map: &Assignments, channels: &[Channel]| {
             let mut readings = Readings::default();
-            map.apply(&mut readings, channels);
+            map.apply(&mut readings, channels, &[]);
             (readings.cpu_fan, readings.system_fan)
         };
         assert_eq!(sample(&map, &channels), (Some(1320.), None));

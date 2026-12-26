@@ -57,6 +57,7 @@ fn build_sensors() {
         ])
         .args([
             "/out:LitePulse.Sensors.exe",
+            "/reference:System.Management.dll",
             "/reference:LibreHardwareMonitorLib.dll",
         ]);
     let lock = std::fs::read_to_string("windows-sensors/packages.lock").unwrap();
@@ -64,13 +65,13 @@ fn build_sensors() {
         let (name, _) = line.split_once(',').expect("invalid sensor package");
         csc.arg(format!("/resource:{name}.dll,{name}.dll"));
     }
+    let sources = env::current_dir().unwrap().join("windows-sensors");
     let output = csc
-        .arg(
-            env::current_dir()
-                .unwrap()
-                .join("windows-sensors")
-                .join("Probe.cs"),
-        )
+        .arg(sources.join("Probe.cs"))
+        .arg(sources.join("Providers.cs"))
+        .arg(sources.join("Legion.cs"))
+        .arg(sources.join("IntelZones.cs"))
+        .arg(sources.join("Oem.cs"))
         .output()
         .expect("run .NET Framework csc");
     assert!(

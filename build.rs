@@ -7,5 +7,67 @@ fn main() {
         embed_resource::compile("app.rc", embed_resource::NONE)
             .manifest_required()
             .unwrap();
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            build_sensors();
+        }
     }
+}
+
+#[cfg(windows)]
+fn build_sensors() {
+    use std::{env, path::PathBuf, process::Command};
+    println!("cargo:rerun-if-changed=windows-sensors");
+    println!("cargo:rerun-if-env-changed=LITEPULSE_SENSOR_CACHE");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap());
+    let restore = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .env_remove("PSModulePath")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "RemoteSigned",
+        ])
+        .args(["-File", "windows-sensors/prepare.ps1", "-Destination"])
+        .arg(&out)
+        .status()
+        .expect("start Windows PowerShell to restore sensor dependencies");
+    assert!(
+        restore.success(),
+        "could not prepare Windows sensor libraries"
+    );
+
+    let mut csc = Command::new(system.join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe"));
+    csc.current_dir(&out)
+        .args([
+            "/nologo",
+            "/utf8output",
+            "/platform:x64",
+            "/target:exe",
+            "/optimize+",
+        ])
+        .args([
+            "/out:LitePulse.Sensors.exe",
+            "/reference:LibreHardwareMonitorLib.dll",
+        ]);
+    let lock = std::fs::read_to_string("windows-sensors/packages.lock").unwrap();
+    for line in lock.lines().skip(1) {
+        let (name, _) = line.split_once(',').expect("invalid sensor package");
+        csc.arg(format!("/resource:{name}.dll,{name}.dll"));
+    }
+    let output = csc
+        .arg(
+            env::current_dir()
+                .unwrap()
+                .join("windows-sensors")
+                .join("Probe.cs"),
+        )
+        .output()
+        .expect("run .NET Framework csc");
+    assert!(
+        output.status.success(),
+        "could not compile LitePulse.Sensors\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

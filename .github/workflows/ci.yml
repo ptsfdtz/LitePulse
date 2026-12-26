@@ -102,6 +102,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Read release notes from the tagged commit
+        uses: actions/checkout@v4
+        with:
+          path: source
+          sparse-checkout: docs/releases
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: LitePulse-*
@@ -122,6 +128,12 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags=(--prerelease --latest=false)
           fi
+          notes="source/docs/releases/v${TAG#v}.md"
+          if [[ -s "$notes" ]]; then
+            flags+=(--notes-file "$notes")
+          else
+            flags+=(--generate-notes)
+          fi
           gh release create "$TAG" LitePulse.exe LitePulse-*.tar.gz *.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "LitePulse $TAG" "${flags[@]}"

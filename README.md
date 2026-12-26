@@ -205,14 +205,15 @@ LitePulse 采用 `主版本号.次版本号.修订号`。**只要更新破坏了
 
 1. 按上表确定版本号。发布大版本时，在文档中列出不兼容变更、受影响的用户、迁移步骤和回退方法，并在发布说明中注明。
 2. 修改根目录 `Cargo.toml` 中的 `[package].version`（例如 `2.4.0`），运行 `cargo check` 同步 `Cargo.lock`。检查差异后，将这两个文件随本次改动一起提交到 `master`。
-3. 在要发布的提交上创建并推送与 `Cargo.toml` 版本号一致的标签。以下以发布 `2.4.0` 为例。
+3. 将发布说明写入 `docs/releases/v版本号.md` 并提交，例如 [v2.1.0](docs/releases/v2.1.0.md)。缺少对应文件时由 GitHub 自动生成说明。
+4. 在要发布的提交上创建并推送与 `Cargo.toml` 版本号一致的标签。以下以发布 `2.4.0` 为例。
 
 ```powershell
 git tag v2.4.0
 git push origin v2.4.0
 ```
 
-发布成功后，在 [Releases](https://github.com/ptsfdtz/LitePulse/releases) 核对自动生成的发布说明、四个平台的程序或压缩包以及各自的 SHA-256 校验文件。
+发布成功后，在 [Releases](https://github.com/ptsfdtz/LitePulse/releases) 核对发布说明、四个平台的程序或压缩包以及各自的 SHA-256 校验文件。
 
 - 正式版标签（如 `v2.4.0` 或 `2.4.0`）会更新 Latest 和固定下载链接。工作流不会比较版本大小，补发旧版本也会改变 Latest。
 - 预发布标签（如 `v3.0.0-rc.1`）适合先验证大版本迁移，不会改变正式版下载链接。验证通过后，按正式版流程发布 `v3.0.0`。

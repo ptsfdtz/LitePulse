@@ -31,7 +31,7 @@ pub fn send(code: i32) {
     CODE.set(code)
 }
 #[cfg(windows)]
-fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
         .join("MixMeter")
         .join("position.ini")

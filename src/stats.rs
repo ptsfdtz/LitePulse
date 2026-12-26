@@ -3,6 +3,8 @@
 mod windows;
 #[cfg(windows)]
 use self::windows as platform;
+#[cfg(windows)]
+pub(crate) use self::windows::fans;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -34,11 +36,13 @@ pub(crate) struct Readings {
     pub system_temp: Option<f32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SensorRow {
     pub device: String,
     pub label: String,
     pub value: String,
+    #[cfg(windows)]
+    pub fan_id: Option<String>,
 }
 
 // A named channel can be shown even when its physical location is unknown.

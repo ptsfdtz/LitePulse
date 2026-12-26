@@ -44,8 +44,9 @@ pub(super) fn sample(rows: Option<&mut Vec<crate::stats::SensorRow>>) -> Reading
                 let raw = data.temperatures[pkg * data.cores as usize + i];
                 if let Some(t) = data.celsius(raw, pkg) {
                     rows.push(crate::stats::SensorRow {
+                        fan_id: None,
                         device: format!("Core Temp · CPU {pkg}"),
-                        label: format!("核心 {i}"),
+                        label: format!("{} {i}", crate::tr("核心", "Core")),
                         value: format!("{t:.1} °C"),
                     });
                 }

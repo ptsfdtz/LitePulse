@@ -156,6 +156,7 @@ fn channel(groups: &std::slice::ChunksExact<'_, u8>, row: &[u8]) -> Option<Senso
         value.push_str(&unit);
     }
     Some(SensorRow {
+        fan_id: None,
         device,
         label,
         value,

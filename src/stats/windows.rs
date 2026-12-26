@@ -3,12 +3,15 @@
 use super::{
     ByteRates, Machine, Readings, Row, Sample, Tasks, Worker, board_name, core_label, cpu_label,
 };
+use crate::tr;
 use crate::wide;
 use std::{collections::HashMap, mem::*, ptr::null_mut, time::Instant};
 #[path = "adl.rs"]
 mod adl;
 #[path = "coretemp.rs"]
 mod coretemp;
+#[path = "fans.rs"]
+pub(crate) mod fans;
 #[path = "frames.rs"]
 mod frames;
 #[path = "gpu.rs"]
@@ -453,8 +456,16 @@ pub(super) fn sample_additional(gpu: &str) -> Readings {
     println!(
         "Sensor channels: {}, logical CPU frequencies: {}, loads: {}",
         report.rows.len(),
-        report.rows.iter().filter(|r| r.label == "实际频率").count(),
-        report.rows.iter().filter(|r| r.label == "占用率").count()
+        report
+            .rows
+            .iter()
+            .filter(|r| r.label == tr("实际频率", "Effective clock"))
+            .count(),
+        report
+            .rows
+            .iter()
+            .filter(|r| r.label == tr("占用率", "Usage"))
+            .count()
     );
     report.readings
 }

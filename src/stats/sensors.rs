@@ -252,6 +252,7 @@ impl Provider {
                 {
                     found = true;
                     rows.push(SensorRow {
+                        fan_id: None,
                         device: if class == "NumericSensor" {
                             "IPMI"
                         } else {
@@ -326,6 +327,7 @@ impl Provider {
                         .unwrap_or(&parent);
                     let provider = if self.open_hardware { "OHM" } else { "LHM" };
                     rows.push(SensorRow {
+                        fan_id: None,
                         device: format!("{provider} · {device}"),
                         label: name,
                         value,

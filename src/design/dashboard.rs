@@ -657,6 +657,8 @@ impl Widget {
             for &metric in metrics {
                 if metric.value(s).is_some() {
                     summary.push(SensorRow {
+                        #[cfg(windows)]
+                        fan_id: None,
                         device: label(device).to_owned(),
                         label: metric.info().1.into(),
                         value: metric.label(s),
@@ -667,6 +669,8 @@ impl Widget {
         for drive in &s.data.drives {
             if let Some(t) = drive.temperature {
                 summary.push(SensorRow {
+                    #[cfg(windows)]
+                    fan_id: None,
                     device: format!("{}  {}", drive.mount, drive.name),
                     label: "磁盘温度".into(),
                     value: format!("{t:.0} °C"),

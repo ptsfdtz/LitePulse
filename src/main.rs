@@ -6,6 +6,7 @@ mod i18n;
 mod modules;
 mod smart;
 mod stats;
+mod updates;
 use desktop::*;
 use gpui::{
     App, Application, Bounds, Timer, WindowBackgroundAppearance, WindowBounds, WindowKind,
@@ -53,10 +54,14 @@ const STARTUP: usize = 7;
 const SETTINGS_TAB: usize = 8;
 const PAGE: usize = 9;
 const SMART: usize = 10;
-const COUNT: usize = 11;
+const AUTO_CHECK: usize = 11;
+const COUNT: usize = 12;
 const TOGGLE_SMART: i32 = 32;
 const SET_RULE: i32 = 33;
 const TOGGLE_STRIP: i32 = 34;
+const TOGGLE_UPDATES: i32 = 35;
+const CHECK_UPDATES: i32 = 36;
+const OPEN_RELEASE: i32 = 37;
 const OPEN_SENSORS: i32 = 38;
 const TOGGLE_LOCK: i32 = 3;
 const TOGGLE_HOVER: i32 = 8;
@@ -71,6 +76,7 @@ impl Motion {
         v[HOVER_OPEN] = f32::from(d.hover);
         v[CLICK_THROUGH] = f32::from(d.lock);
         v[SMART] = f32::from(d.smart.enabled);
+        v[AUTO_CHECK] = f32::from(d.updates.enabled());
         #[cfg(windows)]
         {
             v[STARTUP] = f32::from(d.startup);
@@ -281,6 +287,28 @@ impl Widget {
         let mut redraw = code != 0;
         let mut resize = None;
         let mut layout_changed = false;
+        if code == TOGGLE_UPDATES {
+            d.updates.toggle();
+        }
+        let change = d.updates.poll(code == CHECK_UPDATES);
+        redraw |= change != updates::Change::Idle;
+        #[cfg(windows)]
+        if change == updates::Change::Notify
+            && let Some(tag) = d.updates.available()
+        {
+            d.notify_update(tag);
+        }
+        let code = match code {
+            CHECK_UPDATES => OPEN_SETTINGS,
+            TOGGLE_UPDATES => 0,
+            OPEN_RELEASE => {
+                if let Some(url) = d.updates.release_url() {
+                    cx.open_url(&url);
+                }
+                0
+            }
+            _ => code,
+        };
         #[cfg(windows)]
         if d.poll_drag() {
             self.hold_until = 0;

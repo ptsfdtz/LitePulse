@@ -3015,11 +3015,15 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "raw-window-handle",
+ "semver",
+ "serde",
+ "serde_json",
  "sys-locale",
  "sysinfo 0.40.5",
  "windows 0.61.3",
  "windows-sys 0.59.0",
  "x11rb",
+ "zed-reqwest",
 ]
 
 [[package]]
@@ -7163,6 +7167,7 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

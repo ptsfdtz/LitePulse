@@ -80,6 +80,7 @@ impl State {
             (OPEN_DETAILS, tr("查看概览", "Overview"), false),
             (OPEN_SENSORS, tr("查看传感器", "Sensors"), false),
             (OPEN_SETTINGS, tr("打开设置", "Settings"), false),
+            (CHECK_UPDATES, tr("检查更新", "Check for updates"), false),
             (0, "", false),
             (TOGGLE_LOCK, tr("鼠标穿透", "Click-through"), self.locked),
             (
@@ -113,13 +114,17 @@ fn icon(h: HWND) -> NOTIFYICONDATAW {
     data
 }
 
-fn set_tip(data: &mut NOTIFYICONDATAW, state: State) {
-    data.uFlags |= NIF_TIP | NIF_SHOWTIP;
-    let mut tip = [0u16; 128];
-    for (slot, unit) in tip[..127].iter_mut().zip(state.tip().encode_utf16()) {
+fn shell_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    for (slot, unit) in buf[..N - 1].iter_mut().zip(text.encode_utf16()) {
         *slot = unit;
     }
-    data.szTip = tip;
+    buf
+}
+
+fn set_tip(data: &mut NOTIFYICONDATAW, state: State) {
+    data.uFlags |= NIF_TIP | NIF_SHOWTIP;
+    data.szTip = shell_text(&state.tip());
 }
 
 impl Desk {
@@ -140,6 +145,18 @@ impl Desk {
         }
         let mut data = icon(self.hwnd as _);
         set_tip(&mut data, state);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    pub fn notify_update(&self, tag: &str) {
+        let mut data = icon(self.hwnd as _);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        data.szInfoTitle = shell_text(&format!("LitePulse {tag} {}", tr("已发布", "is available")));
+        data.szInfo = shell_text(tr(
+            "点击查看更新内容并从 GitHub 下载新版。",
+            "Click to see what's new and download the update from GitHub.",
+        ));
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
@@ -176,6 +193,10 @@ pub(super) unsafe fn handle(h: HWND, w: usize, l: isize) {
     let event = l as u16 as u32;
     let id = (l as u32) >> 16;
     let (x, y) = match (id, event) {
+        (ICON_ID | 0, NIN_BALLOONUSERCLICK) => {
+            send(OPEN_RELEASE);
+            return;
+        }
         (ICON_ID, NIN_SELECT | NIN_KEYSELECT) | (0, WM_LBUTTONUP) => {
             send(TOGGLE_STRIP);
             return;
@@ -220,6 +241,8 @@ mod tests {
             (ICON_ID, WM_LBUTTONUP, 0),
             (ICON_ID, NIN_SELECT, TOGGLE_STRIP),
             (ICON_ID, NIN_KEYSELECT, TOGGLE_STRIP),
+            (ICON_ID, NIN_BALLOONUSERCLICK, OPEN_RELEASE),
+            (0, NIN_BALLOONUSERCLICK, OPEN_RELEASE),
             (ICON_ID, WM_RBUTTONUP, 0),
             (0, WM_LBUTTONUP, TOGGLE_STRIP),
         ] {
@@ -254,6 +277,7 @@ mod tests {
                     (OPEN_DETAILS, false),
                     (OPEN_SENSORS, false),
                     (OPEN_SETTINGS, false),
+                    (CHECK_UPDATES, false),
                     (TOGGLE_LOCK, state.locked),
                     (TOGGLE_HOVER, state.hover),
                     (TOGGLE_SMART, state.smart),

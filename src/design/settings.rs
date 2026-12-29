@@ -900,6 +900,21 @@ impl Widget {
             ),
             #[cfg(windows)]
             (9, startup, v[STARTUP], tint),
+            if d.updates.save_failed {
+                (
+                    TOGGLE_UPDATES,
+                    tr("自动检查更新 · 保存失败", "Auto-check · Save failed"),
+                    v[AUTO_CHECK],
+                    RED,
+                )
+            } else {
+                (
+                    TOGGLE_UPDATES,
+                    tr("自动检查更新", "Check for updates automatically"),
+                    v[AUTO_CHECK],
+                    INK,
+                )
+            },
         ];
         let step = (height - header) / action_rows.len() as f32;
         let mid = |i: usize| header + (i as f32 + 0.5) * step;
@@ -958,7 +973,9 @@ impl Widget {
                     }),
                 ),
         );
-        root.child(style).child(actions).child(window_actions())
+        root.child(style)
+            .child(actions)
+            .child(window_actions(&d.updates))
     }
 }
 
@@ -1201,18 +1218,69 @@ fn channel_path(id: &str) -> String {
     format!("{}…{}", &id[..head], &id[tail..])
 }
 
-fn window_actions() -> Div {
-    let footer = card(16., 439., 778., 85.).child(row_text(
-        18.,
-        0.,
-        294.,
-        85.,
-        tr("窗口操作", "Window"),
-        14.,
-        INK,
-        true,
-        false,
-    ));
+fn window_actions(updates: &updates::Updates) -> Div {
+    let (status, color) = if updates.checking() {
+        (
+            tr("正在检查更新…", "Checking for updates…").to_owned(),
+            FAINT,
+        )
+    } else if updates.failed() {
+        (
+            tr("检查失败，请重试", "Check failed · Try again").to_owned(),
+            RED,
+        )
+    } else if let Some(tag) = updates.available() {
+        (
+            format!("{} {tag}", tr("发现新版本", "Update available")),
+            MINT,
+        )
+    } else if updates.checked() {
+        (tr("暂无新版本", "No updates available").to_owned(), FAINT)
+    } else {
+        (
+            tr("GitHub 正式版", "Stable releases on GitHub").to_owned(),
+            FAINT,
+        )
+    };
+    let mut footer = card(16., 439., 778., 85.)
+        .child(row_text(
+            18.,
+            17.,
+            198.,
+            26.,
+            format!("LitePulse v{}", updates::CURRENT),
+            15.,
+            INK,
+            true,
+            false,
+        ))
+        .child(row_text(
+            18., 43., 198., 24., status, 12.5, color, false, false,
+        ))
+        .child(bar(536., 24., 1., 37., GRID));
+    let check = if updates.checking() {
+        row_center(
+            222.,
+            27.5,
+            148.,
+            30.,
+            tr("检查中…", "Checking…"),
+            12.5,
+            DISABLED,
+        )
+        .rounded(unit(9.))
+        .bg(rgb(CONTROL))
+    } else {
+        button(222., 27.5, 148., tr("检查更新", "Check for updates"), false)
+            .on_mouse_down(MouseButton::Left, |_, _, _| send(CHECK_UPDATES))
+    };
+    footer = footer.child(check);
+    if updates.available().is_some() {
+        footer = footer.child(
+            button(380., 27.5, 134., tr("查看新版", "View release"), true)
+                .on_mouse_down(MouseButton::Left, |_, _, _| send(OPEN_RELEASE)),
+        );
+    }
     #[cfg(windows)]
     let footer = footer.child(
         button(558., 27.5, 96., tr("隐藏", "Hide"), false)
@@ -1241,7 +1309,7 @@ fn reopening_settings_keeps_the_tab_but_leaves_fan_details() {
 
 #[test]
 fn window_actions_build_without_duplicate_hover() {
-    let _ = window_actions();
+    let _ = window_actions(&updates::Updates::default());
 }
 
 #[test]

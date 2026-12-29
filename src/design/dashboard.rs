@@ -242,8 +242,36 @@ impl Widget {
         } else {
             &self.stats.model
         };
-        let subtitle_text =
-            |text: &str| row_text(164., 10., 330., 32., text, 12.5, FAINT, false, false);
+        let mut subtitle_width = 330.;
+        if overview
+            && d.updates.enabled()
+            && let Some(tag) = d.updates.available()
+        {
+            subtitle_width = 178.;
+            root = root.child(
+                button(
+                    350.,
+                    11.,
+                    144.,
+                    format!("{} {tag}", tr("新版", "Update")),
+                    true,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, _| send(OPEN_RELEASE)),
+            );
+        }
+        let subtitle_text = |text: &str| {
+            row_text(
+                164.,
+                10.,
+                subtitle_width,
+                32.,
+                text,
+                12.5,
+                FAINT,
+                false,
+                false,
+            )
+        };
         #[cfg(all(windows, target_arch = "x86_64"))]
         let subtitle = match probe::status()
             .filter(|_| self.dashboard_view != Dashboard::Processes && !d.test)

@@ -151,6 +151,7 @@ pub struct Desk {
     // The legacy layout is always the manual one, even while previewing a scene.
     pub layout: Layout,
     pub smart: Smart,
+    pub updates: updates::Updates,
     pub scene: Option<Scene>,
     #[cfg(windows)]
     surface_bounds: Option<(i32, i32, i32, i32)>,
@@ -185,7 +186,11 @@ pub struct Desk {
 impl Desk {
     pub fn new(test: bool) -> Self {
         let data = std::fs::read_to_string(config_path()).unwrap_or_default();
-        Self::from_config(test, &data)
+        let mut desk = Self::from_config(test, &data);
+        if !test {
+            desk.updates = updates::Updates::load(config_path().with_file_name("updates.json"));
+        }
+        desk
     }
     #[cfg(windows)]
     pub fn refresh_startup(&mut self) {
@@ -256,6 +261,7 @@ impl Desk {
             layout,
             scene: smart.enabled.then_some(smart.active),
             smart,
+            updates: Default::default(),
             #[cfg(windows)]
             surface_bounds: None,
             label_size: get(13, LABEL_DEFAULT).clamp(LABEL_MIN, LABEL_MAX),

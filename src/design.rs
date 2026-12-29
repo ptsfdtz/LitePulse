@@ -330,14 +330,16 @@ impl Render for Widget {
         let (x, y, _, _) = d.window_bounds(self.extended);
         let pos = |a: i32, b: i32| ((a - x) as f32 / d.scale, (b - y) as f32 / d.scale);
         let strip = pos(d.strip.0, d.strip.1);
-        let strip = self.strip(&d, strip, window.appearance()).on_mouse_down(
-            MouseButton::Right,
-            |_, _, _| {
+        let strip = self.strip(&d, strip, window.appearance());
+        let strip = if d.passive {
+            strip
+        } else {
+            strip.on_mouse_down(MouseButton::Right, |_, _, _| {
                 if !grabbed() {
                     send(OPEN_SETTINGS);
                 }
-            },
-        );
+            })
+        };
         #[cfg(unix)]
         let strip = strip_interactions(strip);
         let mut root = div()
@@ -349,7 +351,7 @@ impl Render for Widget {
         if self.extended {
             let pane = d.visible_pane();
             #[cfg(windows)]
-            set_visible_pane(Some(pane));
+            d.sync_pane(pane);
             root = root.child(self.panel(&d, pos(pane.0, pane.1), cx));
         }
         root

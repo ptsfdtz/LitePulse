@@ -162,7 +162,7 @@ pub struct Desk {
     height_limit: i32,
     dock: Dock,
     drag: Option<StripDrag>,
-    pub lock: bool,
+    pub passive: bool,
     pub panel: bool,
     pub ink: InkMode,
     #[cfg(windows)]
@@ -184,6 +184,10 @@ pub struct Desk {
     pub test: bool,
 }
 impl Desk {
+    pub fn hover_open(&self) -> bool {
+        !self.passive && self.hover
+    }
+
     pub fn new(test: bool) -> Self {
         let data = std::fs::read_to_string(config_path()).unwrap_or_default();
         let mut desk = Self::from_config(test, &data);
@@ -279,7 +283,8 @@ impl Desk {
                 }
             },
             drag: None,
-            lock: cfg!(windows) && get(6, 0) != 0,
+            // Reuse the original input flag. Also import the two-switch build.
+            passive: cfg!(windows) && (get(6, 0) != 0 || get(19, 0) == 1),
             alpha: get(7, 90).clamp(50, 100),
             panel: get(8, 1) != 0,
             ink: match get(18, 0) {
@@ -335,7 +340,7 @@ impl Desk {
             1, // Legacy readers should use the first layout line.
             self.layout.has(Metric::Gpu) as i32,
             (self.layout.has(Metric::Down) || self.layout.has(Metric::Up)) as i32,
-            self.lock as i32,
+            self.passive as i32,
             self.alpha,
             self.panel as i32,
             self.hover as i32,
@@ -599,6 +604,28 @@ mod tests {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn passive_mode_imports_either_old_switch_and_preserves_hover() {
+        assert!(!Desk::from_config(true, "").passive);
+        for (flag, extra) in [(1, ""), (0, ",1"), (1, ",0"), (1, ",1")] {
+            for hover in [0, 1] {
+                let config = format!("12,34,0,1,1,0,{flag},90,1,{hover},0,1,1,15,6,0,0,0,2{extra}");
+                let desk = Desk::from_config(true, &config);
+                assert!(desk.passive && !desk.hover_open());
+                let config = desk.config();
+                assert_eq!(config.lines().next().unwrap().split(',').count(), 19);
+                let mut saved = Desk::from_config(true, &config);
+                assert!(saved.passive);
+                assert_eq!((saved.x, saved.y, saved.ink), (12, 34, InkMode::Dark));
+                saved.passive = false;
+                let restored = Desk::from_config(true, &saved.config());
+                assert!(!restored.passive);
+                assert_eq!(restored.hover_open(), hover == 1);
+            }
+        }
+    }
 
     #[test]
     fn ink_defaults_to_auto_and_preserves_the_existing_strip() {

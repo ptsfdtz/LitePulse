@@ -8,6 +8,7 @@ use windows_sys::Win32::{
     System::SystemServices::MK_LBUTTON,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
+mod input;
 mod tray;
 pub const REVEAL: u32 = WM_APP + 44;
 #[derive(Clone, Copy)]
@@ -32,7 +33,7 @@ thread_local! {
     static STRIP: Cell<Placement> = Cell::new(Placement::default());
     static PENDING_DRAG: Cell<Option<StripDrag>> = const { Cell::new(None) };
     static PANE: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
-    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static PASSIVE_STRIP: Cell<bool> = const { Cell::new(false) };
     static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -86,13 +87,9 @@ pub fn grabbed() -> bool {
     GRAB.get().is_some_and(|g| g.moved)
 }
 
-pub fn set_visible_pane(bounds: Option<(i32, i32, i32, i32)>) {
-    PANE.set(bounds);
-}
-
 fn hit_test(point: (i32, i32)) -> isize {
     let on_panel = PANE.get().is_some_and(|pane| inside(point, pane));
-    if on_panel || grabbed() || (!LOCKED.get() && inside(point, STRIP.get().bounds)) {
+    if on_panel || grabbed() || (!PASSIVE_STRIP.get() && inside(point, STRIP.get().bounds)) {
         HTCLIENT as isize
     } else {
         HTTRANSPARENT as isize
@@ -156,7 +153,9 @@ unsafe extern "system" fn hook(
         }
         // Keep GPUI's right-button release from ending a native left drag.
         WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP if GRAB.get().is_some() => return 0,
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if inside(pointer(), STRIP.get().bounds) => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
+            if !PASSIVE_STRIP.get() && inside(pointer(), STRIP.get().bounds) =>
+        {
             let dpi = GetDpiForWindow(h);
             GRAB.set(Some(Grab {
                 drag: STRIP.get().grab(pointer()),
@@ -193,6 +192,13 @@ unsafe extern "system" fn hook(
     DefSubclassProc(h, m, w, l)
 }
 impl Desk {
+    pub fn sync_pane(&self, pane: (i32, i32, i32, i32)) {
+        // Reflow can move the panel inside the existing native surface.
+        if PANE.replace(Some(pane)) != Some(pane) && self.passive {
+            unsafe { input::mask_pane(self.hwnd as HWND, pane) };
+        }
+    }
+
     pub fn begin_panel(&mut self) {
         self.panel_bounds = Some(self.window_bounds(true));
     }
@@ -363,8 +369,9 @@ impl Desk {
                 placement.bounds = (0, 0, 0, 0);
             }
             STRIP.set(placement);
-            set_visible_pane(open.then(|| self.visible_pane()));
-            LOCKED.set(self.lock);
+            let pane = open.then(|| self.visible_pane());
+            let pane_moved = PANE.replace(pane) != pane;
+            PASSIVE_STRIP.set(self.passive);
             if dragging && self.show && !open {
                 let mut rect = zeroed();
                 let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
@@ -379,15 +386,10 @@ impl Desk {
                 SetWindowPos(h, null_mut(), x, y, cw, ch, flags);
                 return;
             }
-            let flags = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-            let desired = if self.lock && !open {
-                flags | WS_EX_TRANSPARENT
-            } else {
-                flags & !WS_EX_TRANSPARENT
-            };
-            if flags != desired {
-                SetWindowLongW(h, GWL_EXSTYLE, desired as i32);
-            } else if (self.panel_bounds.is_some() || self.surface_bounds.is_some())
+            let changed = input::set_style(h, self.passive, open);
+            if !changed
+                && !pane_moved
+                && (self.panel_bounds.is_some() || self.surface_bounds.is_some())
                 && self.show
                 && IsWindowVisible(h) != 0
             {
@@ -418,6 +420,11 @@ impl Desk {
                         SWP_HIDEWINDOW
                     },
             );
+            if self.passive
+                && let Some(pane) = pane
+            {
+                input::mask_pane(h, pane);
+            }
         }
     }
 }
@@ -490,15 +497,15 @@ fn editor_passes_through_unused_space_and_keeps_the_pane_interactive() {
         bounds: (-680, 0, 360, 36),
         ..Default::default()
     });
-    set_visible_pane(Some((-905, 41, 810, 540)));
+    PANE.set(Some((-905, 41, 810, 540)));
     assert_eq!(hit_test((-500, 20)), HTCLIENT as isize);
     assert_eq!(hit_test((-950, 50)), HTTRANSPARENT as isize);
     assert_eq!(hit_test((-500, 39)), HTTRANSPARENT as isize);
-    LOCKED.set(true);
+    PASSIVE_STRIP.set(true);
     assert_eq!(hit_test((-500, 20)), HTTRANSPARENT as isize);
     assert_eq!(hit_test((-500, 50)), HTCLIENT as isize);
-    LOCKED.set(false);
-    set_visible_pane(None);
+    PASSIVE_STRIP.set(false);
+    PANE.set(None);
     STRIP.set(Placement::default());
 }
 

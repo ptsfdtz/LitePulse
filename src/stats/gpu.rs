@@ -262,14 +262,6 @@ impl Gpu {
 
     pub(super) fn sample(&mut self, details: bool) -> GpuSample {
         let mut sample = self.capacity;
-        if self.query.collect() {
-            sample.used = self.query.value(self.memory).map(|n| n as u64);
-            let mut load = EngineLoad::default();
-            self.query.array(self.engines, |name, value| {
-                load.record(&self.instance, name, value);
-            });
-            sample.load = load.peak;
-        }
         if let Some(luid) = self.luid {
             if let Some(r) = statistics(luid, D3DKMT_QUERYSTATISTICS_PHYSICAL_ADAPTER) {
                 sample.sensors(unsafe { r.PhysAdapterInformation });
@@ -277,6 +269,21 @@ impl Gpu {
             // QueryNode.NodeId defaults to the adapter's first engine (node 0).
             if let Some(r) = statistics(luid, D3DKMT_QUERYSTATISTICS_NODE) {
                 sample.clock(unsafe { r.NodeInformation.NodePerfData });
+            }
+        }
+        // AMD graphics activity can be zero while a video engine is busy.
+        // Keep collecting PDH for VRAM and a warm fallback on driver errors.
+        if let Some(amd) = &mut self.amd {
+            amd.sample(&mut sample, details);
+        }
+        if self.query.collect() {
+            sample.used = self.query.value(self.memory).map(|n| n as u64);
+            if sample.load.is_none() {
+                let mut load = EngineLoad::default();
+                self.query.array(self.engines, |name, value| {
+                    load.record(&self.instance, name, value);
+                });
+                sample.load = load.peak;
             }
         }
         if (details || sample.load.is_none())
@@ -289,9 +296,6 @@ impl Gpu {
             && let Some(intel) = &mut self.intel
         {
             intel.supplement(&mut sample);
-        }
-        if details && let Some(amd) = &mut self.amd {
-            amd.supplement(&mut sample);
         }
         sample
     }

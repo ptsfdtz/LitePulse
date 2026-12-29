@@ -10,7 +10,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 #[derive(Clone, Copy, PartialEq)]
 struct State {
     show: bool,
-    locked: bool,
+    passive: bool,
     hover: bool,
     smart: bool,
     usage: [i16; 3],
@@ -25,8 +25,8 @@ impl State {
     fn new(d: &Desk, usage: Option<[f32; 3]>) -> Self {
         Self {
             show: d.show,
-            locked: d.lock,
-            hover: d.hover,
+            passive: d.passive,
+            hover: d.hover_open(),
             smart: d.smart.enabled,
             usage: usage.unwrap_or([-1.; 3]).map(|n| {
                 if n.is_finite() && n >= 0. {
@@ -57,16 +57,26 @@ impl State {
                 tr("内存", "RAM")
             ));
         }
-        if self.locked {
-            tip.push_str(tr(" · 鼠标穿透", " · Click-through"));
+        if self.passive {
+            tip.push_str(tr(" · 无感模式", " · Passive mode"));
         }
-        if i18n::chinese() {
-            format!("{tip}\n左键{}，右键快捷菜单", self.visibility_label())
+        let action = if self.passive {
+            tr("查看概览", "Overview")
         } else {
-            format!(
-                "{tip}\nClick: {} · Right-click: Menu",
-                self.visibility_label()
-            )
+            self.visibility_label()
+        };
+        if i18n::chinese() {
+            format!("{tip}\n左键{action}，右键快捷菜单")
+        } else {
+            format!("{tip}\nClick: {action} · Right-click: Menu")
+        }
+    }
+
+    fn primary_action(self) -> i32 {
+        if self.passive {
+            OPEN_DETAILS
+        } else {
+            TOGGLE_STRIP
         }
     }
 
@@ -82,7 +92,7 @@ impl State {
             (OPEN_SETTINGS, tr("打开设置", "Settings"), false),
             (CHECK_UPDATES, tr("检查更新", "Check for updates"), false),
             (0, "", false),
-            (TOGGLE_LOCK, tr("鼠标穿透", "Click-through"), self.locked),
+            (TOGGLE_PASSIVE, tr("无感模式", "Passive mode"), self.passive),
             (
                 TOGGLE_HOVER,
                 tr("悬停展开详情", "Show details on hover"),
@@ -99,9 +109,15 @@ impl State {
             } else {
                 MF_STRING
             };
-            AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
+            let disabled = self.passive && id == TOGGLE_HOVER;
+            AppendMenuW(
+                menu,
+                flags | if disabled { MF_GRAYED } else { 0 },
+                id as usize,
+                wide(label).as_ptr(),
+            );
         }
-        SetMenuDefaultItem(menu, TOGGLE_STRIP as u32, 0);
+        SetMenuDefaultItem(menu, self.primary_action() as u32, 0);
         menu
     }
 }
@@ -140,7 +156,7 @@ impl Desk {
         let Some(old) = STATE.get() else { return };
         let state = State::new(self, usage);
         STATE.set(Some(state));
-        if (old.show, old.locked, old.usage) == (state.show, state.locked, state.usage) {
+        if (old.show, old.passive, old.usage) == (state.show, state.passive, state.usage) {
             return;
         }
         let mut data = icon(self.hwnd as _);
@@ -198,7 +214,7 @@ pub(super) unsafe fn handle(h: HWND, w: usize, l: isize) {
             return;
         }
         (ICON_ID, NIN_SELECT | NIN_KEYSELECT) | (0, WM_LBUTTONUP) => {
-            send(TOGGLE_STRIP);
+            send(state.primary_action());
             return;
         }
         (ICON_ID, WM_CONTEXTMENU) => (w as i16 as i32, (w >> 16) as i16 as i32),
@@ -234,8 +250,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selection_toggles_once_and_never_sends_unlock() {
-        let d = Desk::from_config(true, "0,0,1,1,1,1,1");
+    fn normal_selection_toggles_visibility_once() {
+        let d = Desk::from_config(true, "");
         STATE.set(Some(State::new(&d, None)));
         for (id, event, expected) in [
             (ICON_ID, WM_LBUTTONUP, 0),
@@ -253,6 +269,40 @@ mod tests {
     }
 
     #[test]
+    fn passive_tray_opens_the_overview_and_keeps_the_exit_switch_enabled() {
+        let mut d = Desk::from_config(true, "");
+        d.passive = true;
+        for show in [true, false] {
+            d.show = show;
+            let state = State::new(&d, None);
+            assert!(state.passive && !state.hover);
+            assert!(state.tip().contains(tr("无感模式", "Passive mode")));
+            assert!(state.tip().contains(tr("查看概览", "Overview")));
+            STATE.set(Some(state));
+            unsafe {
+                for (id, event) in [
+                    (ICON_ID, NIN_SELECT),
+                    (ICON_ID, NIN_KEYSELECT),
+                    (0, WM_LBUTTONUP),
+                ] {
+                    handle(null_mut(), 0, ((id << 16) | event) as isize);
+                    assert_eq!(crate::desktop::take(), OPEN_DETAILS);
+                }
+                let menu = state.menu();
+                assert_eq!(GetMenuDefaultItem(menu, 0, 0), OPEN_DETAILS as u32);
+                for id in [TOGGLE_HOVER, TOGGLE_PASSIVE, OPEN_SETTINGS, TOGGLE_STRIP] {
+                    let flags = GetMenuState(menu, id as u32, MF_BYCOMMAND);
+                    assert_ne!(flags, u32::MAX);
+                    assert_eq!(flags & MF_GRAYED != 0, id == TOGGLE_HOVER);
+                    assert_eq!(flags & MF_CHECKED != 0, id == TOGGLE_PASSIVE);
+                }
+                DestroyMenu(menu);
+            }
+        }
+        STATE.set(None);
+    }
+
+    #[test]
     fn hidden_tip_drops_stale_samples_and_menu_reflects_preferences() {
         let mut d = Desk::from_config(true, "");
         let sample = Some([0., 68.9, f32::NAN]);
@@ -261,7 +311,6 @@ mod tests {
         assert!(visible.tip().contains("69%"));
         assert!(visible.tip().contains("GPU —"));
         d.show = false;
-        d.lock = true;
         d.hover = false;
         d.smart.enabled = true;
         let hidden = State::new(&d, sample);
@@ -278,7 +327,7 @@ mod tests {
                     (OPEN_SENSORS, false),
                     (OPEN_SETTINGS, false),
                     (CHECK_UPDATES, false),
-                    (TOGGLE_LOCK, state.locked),
+                    (TOGGLE_PASSIVE, false),
                     (TOGGLE_HOVER, state.hover),
                     (TOGGLE_SMART, state.smart),
                     (99, false),

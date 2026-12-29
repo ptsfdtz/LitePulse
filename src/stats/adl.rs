@@ -1,4 +1,4 @@
-//! Read-only AMD Display Library fallback. See AdapterInfo, ADLPMLogDataOutput
+//! Read-only AMD Display Library metrics. See AdapterInfo, ADLPMLogDataOutput
 //! and the sensor IDs in https://github.com/GPUOpen-LibrariesAndSDKs/display-library/tree/master/include
 use super::gpu::GpuSample;
 use std::{
@@ -91,6 +91,14 @@ const _: () = {
 };
 
 impl Log {
+    fn graphics_load(&self) -> Option<f32> {
+        const ACTIVITY_GFX: usize = 19;
+        match self.sensors[ACTIVITY_GFX] {
+            [1, percent @ 0..=100] => Some(percent as f32),
+            _ => None,
+        }
+    }
+
     fn supplement(&self, sample: &mut GpuSample) {
         const EDGE: usize = 8;
         const FAN_RPM: usize = 14;
@@ -194,18 +202,21 @@ impl Amd {
         }
     }
 
-    pub(super) fn supplement(&mut self, sample: &mut GpuSample) {
-        if sample.temperature.is_some() && sample.fan.is_some() && sample.power.is_some() {
-            return;
-        }
+    pub(super) fn sample(&mut self, sample: &mut GpuSample, details: bool) {
         if let Some(read) = self.log {
             let mut log = Log {
                 size: size_of::<Log>() as i32,
                 sensors: [[0; 2]; 256],
             };
             if unsafe { read(self.context, self.index, &mut log) } == 0 {
-                log.supplement(sample);
+                sample.load = log.graphics_load();
+                if details {
+                    log.supplement(sample);
+                }
             }
+        }
+        if !details {
+            return;
         }
         // Older drivers expose Overdrive5 only. Temperature is in millidegrees
         // Celsius. Require explicit RPM units and never convert a fan duty cycle.
@@ -243,6 +254,27 @@ impl Drop for Amd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_activity_accepts_idle_and_full_load_but_rejects_invalid_data() {
+        let mut log = Log {
+            size: size_of::<Log>() as i32,
+            sensors: [[0; 2]; 256],
+        };
+        log.sensors[20] = [1, 100]; // Memory activity is independent.
+        for (reading, expected) in [
+            ([0, 0], None),
+            ([0, 65], None),
+            ([1, -1], None),
+            ([1, 101], None),
+            ([1, 0], Some(0.)),
+            ([1, 24], Some(24.)),
+            ([1, 100], Some(100.)),
+        ] {
+            log.sensors[19] = reading;
+            assert_eq!(log.graphics_load(), expected);
+        }
+    }
 
     #[test]
     fn single_amd_pci_match_does_not_require_adapter_id_support() {

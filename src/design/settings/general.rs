@@ -186,17 +186,17 @@ impl Widget {
         let action_rows = [
             (TOGGLE_SMART, tr("智能模式", "Smart mode"), v[SMART], INK),
             (5, tr("显示底板", "Show background"), v[BACK], INK),
+            #[cfg(windows)]
+            (
+                TOGGLE_PASSIVE,
+                tr("无感模式", "Passive mode"),
+                v[PASSIVE],
+                INK,
+            ),
             (
                 TOGGLE_HOVER,
                 tr("悬停展开详情", "Show details on hover"),
                 v[HOVER_OPEN],
-                INK,
-            ),
-            #[cfg(windows)]
-            (
-                TOGGLE_LOCK,
-                tr("鼠标穿透", "Click-through"),
-                v[CLICK_THROUGH],
                 INK,
             ),
             #[cfg(windows)]
@@ -226,7 +226,6 @@ impl Widget {
             let hit_height = step - 2.;
             let center = hit_height * 0.5;
             let toggle = box_at(18., mid(i) - center, 348., hit_height)
-                .cursor_pointer()
                 .child(row_text(
                     0., 0., 284., hit_height, title, 14., color, true, false,
                 ))
@@ -237,9 +236,14 @@ impl Widget {
                     18.,
                     18.,
                     blend(INK, PANEL, on),
-                ))
-                .on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd));
-            actions = actions.child(toggle);
+                ));
+            actions = actions.child(if d.passive && cmd == TOGGLE_HOVER {
+                toggle.opacity(0.48)
+            } else {
+                toggle
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| send(cmd))
+            });
         }
         let title = if d.smart.enabled {
             format!(

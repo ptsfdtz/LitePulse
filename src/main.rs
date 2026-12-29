@@ -44,7 +44,7 @@ fn spring(value: &mut f32, speed: &mut f32, dest: f32, omega: f32, dt: f32) -> b
 
 const BACK: usize = 0;
 const HOVER_OPEN: usize = 1;
-const CLICK_THROUGH: usize = 2;
+const PASSIVE: usize = 2;
 const ALPHA_TAB: usize = 3;
 const OPACITY: usize = 4;
 const SORT: usize = 5;
@@ -63,7 +63,7 @@ const TOGGLE_UPDATES: i32 = 35;
 const CHECK_UPDATES: i32 = 36;
 const OPEN_RELEASE: i32 = 37;
 const OPEN_SENSORS: i32 = 38;
-const TOGGLE_LOCK: i32 = 3;
+const TOGGLE_PASSIVE: i32 = 39;
 const TOGGLE_HOVER: i32 = 8;
 const SETTINGS_HOLD_MS: u64 = 3600;
 struct Motion {
@@ -74,8 +74,8 @@ impl Motion {
     fn targets(d: &Desk, open: bool, appearance: bool) -> [f32; COUNT] {
         let mut v = [0.; COUNT];
         v[BACK] = f32::from(d.panel);
-        v[HOVER_OPEN] = f32::from(d.hover);
-        v[CLICK_THROUGH] = f32::from(d.lock);
+        v[HOVER_OPEN] = f32::from(d.hover_open());
+        v[PASSIVE] = f32::from(d.passive);
         v[SMART] = f32::from(d.smart.enabled);
         v[AUTO_CHECK] = f32::from(d.updates.enabled());
         #[cfg(windows)]
@@ -181,7 +181,10 @@ struct Widget {
 impl Widget {
     fn init(d: Rc<RefCell<Desk>>, _window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Self {
         let now = clock();
-        if !d.borrow().test && !std::env::args_os().any(|arg| arg == "--startup") {
+        if !d.borrow().test
+            && !d.borrow().passive
+            && !std::env::args_os().any(|arg| arg == "--startup")
+        {
             send(if std::env::args_os().any(|arg| arg == "--sensors") {
                 OPEN_SENSORS
             } else {
@@ -309,6 +312,8 @@ impl Widget {
             d.notify_update(tag);
         }
         let code = match code {
+            // A second launch must not undo tray-only access.
+            20 | TOGGLE_HOVER if d.passive => 0,
             CHECK_UPDATES => OPEN_SETTINGS,
             TOGGLE_UPDATES => 0,
             OPEN_RELEASE => {
@@ -342,14 +347,8 @@ impl Widget {
             } else {
                 Dashboard::Overview
             };
-            // Only a second launch explicitly recovers a locked strip.
             if self.open && (self.settings || self.dashboard_view != page) {
                 self.motion.enter_page(page == Dashboard::Sensors);
-            }
-            if code == 20 && d.lock {
-                d.lock = false;
-                d.save();
-                resize = Some(true);
             }
             d.show = true;
             self.settings = false;
@@ -399,7 +398,7 @@ impl Widget {
             match code {
                 1 => d.show = false,
                 TOGGLE_STRIP => d.show = !d.show,
-                TOGGLE_LOCK => d.lock = !d.lock,
+                TOGGLE_PASSIVE => d.passive = !d.passive,
                 TOGGLE_SMART => {
                     d.smart.toggle();
                     if d.smart.enabled {
@@ -464,13 +463,14 @@ impl Widget {
                 self.delay_until = now + 640;
                 self.entered = 0;
             } else if self.settings
+                && !(code == TOGGLE_PASSIVE && d.passive)
                 && matches!(
                     code,
-                    TOGGLE_LOCK | 5 | TOGGLE_HOVER | 9 | 30 | TOGGLE_SMART | SET_RULE
+                    TOGGLE_PASSIVE | 5 | TOGGLE_HOVER | 9 | 30 | TOGGLE_SMART | SET_RULE
                         | 150..=200 | 300..=499
                 )
             {
-                if code == TOGGLE_LOCK {
+                if code == TOGGLE_PASSIVE {
                     resize = Some(true);
                 }
                 self.hold_until = now + 750;
@@ -514,9 +514,14 @@ impl Widget {
             return (resize, NextPulse::After(160));
         }
         let p = pointer();
-        let in_strip = inside(p, d.strip);
+        let in_strip = !d.passive && inside(p, d.strip);
         let mut rect = d.visible_pane();
-        let padding = ((GAP + 2) as f32 * d.scale).ceil() as i32;
+        // In passive mode only the explicitly opened pane can keep itself open.
+        let padding = if d.passive {
+            0
+        } else {
+            ((GAP + 2) as f32 * d.scale).ceil() as i32
+        };
         rect.0 -= padding;
         rect.1 -= padding;
         rect.2 += padding * 2;
@@ -565,7 +570,7 @@ impl Widget {
             } else if t >= 11000 {
                 self.dashboard_view = Dashboard::Overview;
             }
-        } else if grabbed() || (!d.hover && !self.extended) || now < self.delay_until {
+        } else if grabbed() || (!d.hover_open() && !self.extended) || now < self.delay_until {
             self.open = false;
             self.entered = 0
         } else if in_strip || (self.extended && inside(p, rect)) {
@@ -750,8 +755,8 @@ fn main() {
                 eprintln!(
                     "{}",
                     tr(
-                        "LitePulse 已在运行。已唤起原窗口，切换到新版本请先从托盘退出。",
-                        "LitePulse is already running. Quit from the system tray before switching versions."
+                        "LitePulse 已在运行，可从任务栏托盘打开。切换到新版本请先从托盘退出。",
+                        "LitePulse is already running. Use the system tray to open it or quit before switching versions."
                     )
                 );
                 // The running instance may have started before a language change.

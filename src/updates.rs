@@ -95,6 +95,10 @@ impl Updates {
         self.pending.is_some()
     }
 
+    pub fn checking_manually(&self) -> bool {
+        self.manual && self.checking()
+    }
+
     pub fn failed(&self) -> bool {
         self.cache.failed
     }
@@ -229,6 +233,31 @@ mod tests {
             fs::write(&path, serde_json::json!({"available":tag}).to_string()).unwrap();
             assert!(Updates::load(path.clone()).release_url().is_none());
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_manual_check_waits_for_an_existing_request_until_its_result_is_ready() {
+        let path = std::env::temp_dir().join(format!("lp-manual-{}.json", std::process::id()));
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut updates = Updates {
+            path: Some(path.clone()),
+            pending: Some(thread::spawn(move || receive.recv().ok())),
+            ..Updates::default()
+        };
+        assert!(!updates.checking_manually());
+        assert_eq!(updates.poll(true), Change::Idle);
+        assert!(updates.checking_manually());
+        assert_eq!(updates.poll(false), Change::Idle);
+        assert!(updates.checking_manually());
+
+        send.send("v99.0.0".into()).unwrap();
+        while !updates.pending.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        assert_eq!(updates.poll(false), Change::Refresh);
+        assert!(!updates.checking_manually());
+        assert_eq!(updates.available(), Some("v99.0.0"));
         fs::remove_file(path).unwrap();
     }
 

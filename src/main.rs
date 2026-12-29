@@ -65,6 +65,7 @@ const OPEN_RELEASE: i32 = 37;
 const OPEN_SENSORS: i32 = 38;
 const TOGGLE_LOCK: i32 = 3;
 const TOGGLE_HOVER: i32 = 8;
+const SETTINGS_HOLD_MS: u64 = 3600;
 struct Motion {
     v: [f32; COUNT],
     speed: [f32; COUNT],
@@ -290,6 +291,15 @@ impl Widget {
         if code == TOGGLE_UPDATES {
             d.updates.toggle();
         }
+        // A tray check can outlast the initial grace period. Extend it before
+        // polling so the result gets a full reading interval, even on a slow link.
+        if self.settings
+            && self.settings_page == SettingsPage::General
+            && self.hold_until != 0
+            && d.updates.checking_manually()
+        {
+            self.hold_until = now + SETTINGS_HOLD_MS;
+        }
         let change = d.updates.poll(code == CHECK_UPDATES);
         redraw |= change != updates::Change::Idle;
         #[cfg(windows)]
@@ -379,7 +389,12 @@ impl Widget {
             self.settings = true;
             self.left = 0;
             self.delay_until = 0;
-            self.hold_until = now + if code == OPEN_SETTINGS { 3600 } else { 750 };
+            self.hold_until = now
+                + if code == OPEN_SETTINGS {
+                    SETTINGS_HOLD_MS
+                } else {
+                    750
+                };
         } else if code != 0 {
             match code {
                 1 => d.show = false,

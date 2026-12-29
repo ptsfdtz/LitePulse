@@ -321,6 +321,7 @@ impl Sampler {
         s.gpu = self.gpu.name().into();
         s.gpu_load = gpu.load;
         s.gpu_mhz = gpu.mhz;
+        s.gpu_voltage = gpu.voltage;
         s.vram_used = gpu.used;
         s.vram_total = gpu.total;
         s.shared = gpu.shared;

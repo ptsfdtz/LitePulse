@@ -787,6 +787,15 @@ impl Widget {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(volts) = s.data.gpu_voltage {
+            summary.push(SensorRow {
+                device: label(&s.data.gpu).to_owned(),
+                label: tr("GPU 电压", "GPU voltage").into(),
+                value: format!("{volts:.3} V"),
+                fan_id: None,
+            });
+        }
         for drive in &s.data.drives {
             if let Some(t) = drive.temperature {
                 summary.push(SensorRow {

@@ -17,6 +17,7 @@ pub(super) struct GpuSample {
     pub(super) shared: bool,
     pub(super) intel_igpu: bool,
     pub(super) temperature: Option<f32>,
+    pub(super) voltage: Option<f32>,
     pub(super) fan: Option<f32>,
     pub(super) power: Option<f32>,
 }

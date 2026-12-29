@@ -18,6 +18,17 @@ type Close = unsafe extern "C" fn(Handle) -> u32;
 type Enumerate = unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> u32;
 type Properties = unsafe extern "C" fn(Handle, *mut Adapter) -> u32;
 type Read = unsafe extern "C" fn(Handle, *mut Telemetry) -> u32;
+type FanState = unsafe extern "C" fn(Handle, u32, *mut i32) -> u32;
+type TempProperties = unsafe extern "C" fn(Handle, *mut TempInfo) -> u32;
+type TempState = unsafe extern "C" fn(Handle, *mut f64) -> u32;
+
+#[repr(C)]
+struct TempInfo {
+    size: u32,
+    version: u8,
+    kind: u32,
+    max_temperature: f64,
+}
 
 #[repr(C)]
 struct InitArgs {
@@ -82,13 +93,16 @@ const _: () = {
     assert!(size_of::<Adapter>() == 320);
     assert!(size_of::<Item>() == 24);
     assert!(size_of::<Telemetry>() == 1024);
+    assert!(size_of::<TempInfo>() == 24);
 };
 
 const MHZ: u32 = 0;
+const VOLTS: u32 = 3;
 const CELSIUS: u32 = 5;
 const JOULES: u32 = 6;
 const SECONDS: u32 = 7;
 const RPM: u32 = 9;
+const MILLIVOLTS: u32 = 13;
 
 impl Item {
     fn value(self, units: u32) -> Option<f64> {
@@ -122,6 +136,12 @@ struct Counters {
 
 impl Counters {
     fn supplement(&mut self, t: &Telemetry, integrated: bool, s: &mut GpuSample) {
+        s.voltage = t
+            .voltage
+            .value(VOLTS)
+            .or_else(|| t.voltage.value(MILLIVOLTS).map(|mv| mv / 1000.))
+            .filter(|&v| v > 0. && v <= 5.)
+            .map(|v| v as f32);
         s.temperature = s.temperature.or_else(|| {
             t.temperature
                 .value(CELSIUS)
@@ -175,6 +195,106 @@ impl Counters {
     }
 }
 
+// IGCL returns borrowed handles valid until ctlClose. Discover each list
+// once per session, including adapters which expose no sensors at all.
+unsafe fn handles(parent: Handle, enumerate: Enumerate) -> Vec<Handle> {
+    let mut count = 0;
+    if enumerate(parent, &mut count, null_mut()) != 0 || !(1..=64).contains(&count) {
+        return Vec::new();
+    }
+    let mut result = vec![null_mut(); count as usize];
+    if enumerate(parent, &mut count, result.as_mut_ptr()) != 0 {
+        return Vec::new();
+    }
+    result.truncate(count as usize);
+    result.retain(|h| !h.is_null());
+    result
+}
+
+#[derive(Default)]
+struct DirectSensors {
+    fan: Option<FanState>,
+    fans: Vec<Handle>,
+    temperature: Option<TempState>,
+    gpu: Vec<Handle>,
+    global: Vec<Handle>,
+}
+
+impl DirectSensors {
+    unsafe fn discover(dll: HMODULE, adapter: Handle, integrated: bool) -> Self {
+        let symbol = |name: &CStr| GetProcAddress(dll, name.as_ptr().cast());
+        let enum_fans: Option<Enumerate> = transmute(symbol(c"ctlEnumFans"));
+        let enum_temps: Option<Enumerate> = transmute(symbol(c"ctlEnumTemperatureSensors"));
+        let properties: Option<TempProperties> = transmute(symbol(c"ctlTemperatureGetProperties"));
+        let fan: Option<FanState> = transmute(symbol(c"ctlFanGetState"));
+        let temperature: Option<TempState> = transmute(symbol(c"ctlTemperatureGetState"));
+        let mut s = Self {
+            fan,
+            temperature,
+            ..Self::default()
+        };
+        if let (Some(enumerate), Some(_)) = (enum_fans, s.fan) {
+            s.fans = handles(adapter, enumerate);
+        }
+        if let (Some(enumerate), Some(properties), Some(_)) =
+            (enum_temps, properties, s.temperature)
+        {
+            for sensor in handles(adapter, enumerate) {
+                let mut info = TempInfo {
+                    size: size_of::<TempInfo>() as u32,
+                    version: 0,
+                    kind: u32::MAX,
+                    max_temperature: 0.,
+                };
+                if properties(sensor, &mut info) == 0 {
+                    s.add_temperature(sensor, info.kind, integrated);
+                }
+            }
+        }
+        s
+    }
+
+    fn add_temperature(&mut self, sensor: Handle, kind: u32, integrated: bool) {
+        match kind {
+            1 => self.gpu.push(sensor), // CTL_TEMP_SENSORS_GPU
+            0 if !integrated => self.global.push(sensor),
+            _ => {} // Never substitute VRAM, minimum or shared package sensors.
+        }
+    }
+
+    fn supplement(&self, sample: &mut GpuSample) {
+        if sample.fan.is_none()
+            && let Some(read) = self.fan
+        {
+            // ctl_fan_speed_units_t differs from telemetry's ctl_units_t.
+            const FAN_RPM: u32 = 0;
+            sample.fan = self
+                .fans
+                .iter()
+                .filter_map(|&h| {
+                    let mut rpm = -1;
+                    (unsafe { read(h, FAN_RPM, &mut rpm) } == 0 && (0..65535).contains(&rpm))
+                        .then_some(rpm as f32)
+                })
+                .reduce(f32::max);
+        }
+        if sample.temperature.is_none()
+            && let Some(read) = self.temperature
+        {
+            let hottest = |channels: &[Handle]| {
+                channels
+                    .iter()
+                    .filter_map(|&h| {
+                        let mut t = 0.;
+                        (unsafe { read(h, &mut t) } == 0 && t > 0. && t <= 150.).then_some(t as f32)
+                    })
+                    .reduce(f32::max)
+            };
+            sample.temperature = hottest(&self.gpu).or_else(|| hottest(&self.global));
+        }
+    }
+}
+
 struct Library(HMODULE);
 
 impl Drop for Library {
@@ -186,11 +306,12 @@ impl Drop for Library {
 pub(super) struct Intel {
     _library: Library,
     close: Close,
-    read: Read,
+    read: Option<Read>,
     api: Handle,
     adapter: Handle,
     integrated: bool,
     counters: Counters,
+    direct: DirectSensors,
 }
 
 impl Intel {
@@ -215,7 +336,7 @@ impl Intel {
             let close: Close = transmute(symbol(c"ctlClose")?);
             let enumerate: Enumerate = transmute(symbol(c"ctlEnumerateDevices")?);
             let properties: Properties = transmute(symbol(c"ctlGetDeviceProperties")?);
-            let read: Read = transmute(symbol(c"ctlPowerTelemetryGet")?);
+            let read: Option<Read> = transmute(symbol(c"ctlPowerTelemetryGet"));
             let mut args = InitArgs {
                 size: size_of::<InitArgs>() as u32,
                 app_version: 0x0001_0001,
@@ -234,20 +355,9 @@ impl Intel {
                 adapter: null_mut(),
                 integrated: false,
                 counters: Counters::default(),
+                direct: DirectSensors::default(),
             };
-            let mut count = 0;
-            if enumerate(api, &mut count, null_mut()) != 0 || !(1..=64).contains(&count) {
-                return None;
-            }
-            let mut adapters = vec![null_mut(); count as usize];
-            if enumerate(api, &mut count, adapters.as_mut_ptr()) != 0 {
-                return None;
-            }
-            for adapter in adapters
-                .into_iter()
-                .take(count as usize)
-                .filter(|h| !h.is_null())
-            {
+            for adapter in handles(api, enumerate) {
                 let mut id = LUID::default();
                 let mut props = Adapter {
                     size: size_of::<Adapter>() as u32,
@@ -263,6 +373,7 @@ impl Intel {
                 {
                     intel.adapter = adapter;
                     intel.integrated = props.flags & 1 != 0;
+                    intel.direct = DirectSensors::discover(dll, adapter, intel.integrated);
                     return Some(intel);
                 }
             }
@@ -275,11 +386,15 @@ impl Intel {
             size: size_of::<Telemetry>() as u32,
             ..unsafe { zeroed() }
         };
-        if unsafe { (self.read)(self.adapter, &mut t) } == 0 {
+        if self
+            .read
+            .is_some_and(|read| unsafe { read(self.adapter, &mut t) } == 0)
+        {
             self.counters.supplement(&t, self.integrated, sample);
         } else {
             self.counters = Counters::default();
         }
+        self.direct.supplement(sample);
     }
 }
 
@@ -317,6 +432,69 @@ mod tests {
         t.frequency = item(MHZ, 900.);
         Counters::default().supplement(&t, true, &mut s);
         assert_eq!((s.mhz, s.temperature), (Some(1300.), Some(67.)));
+    }
+
+    #[test]
+    fn voltage_uses_driver_units_and_excludes_bad_samples() {
+        let mut sample = GpuSample::default();
+        for (units, value, expected) in [
+            (VOLTS, 0.465, Some(0.465)),
+            (MILLIVOLTS, 1090., Some(1.09)),
+            (MHZ, 1., None),
+            (VOLTS, 500., None),
+            (VOLTS, f64::NAN, None),
+            (VOLTS, 0., None),
+        ] {
+            let t = Telemetry {
+                voltage: item(units, value),
+                ..unsafe { zeroed() }
+            };
+            Counters::default().supplement(&t, true, &mut sample);
+            assert_eq!(sample.voltage, expected);
+        }
+    }
+
+    #[test]
+    fn direct_sensors_only_fill_gaps_and_ignore_invalid_channels() {
+        unsafe extern "C" fn fan(h: Handle, units: u32, rpm: *mut i32) -> u32 {
+            *rpm = h as i32;
+            u32::from(units != 0 || *rpm == 4096)
+        }
+        unsafe extern "C" fn temperature(h: Handle, t: *mut f64) -> u32 {
+            *t = h as usize as f64;
+            u32::from(*t == 90.)
+        }
+        for integrated in [false, true] {
+            let mut sensors = DirectSensors {
+                temperature: Some(temperature),
+                fan: Some(fan),
+                fans: vec![
+                    0usize as Handle,
+                    (-1isize) as Handle,
+                    65535usize as Handle,
+                    4096usize as Handle,
+                ],
+                ..Default::default()
+            };
+            for (value, kind) in [(72, 0), (86, 2), (77, 4), (90, 1), (151, 1)] {
+                sensors.add_temperature(value as Handle, kind, integrated);
+            }
+            let mut sample = GpuSample::default();
+            sensors.supplement(&mut sample);
+            assert_eq!(sample.temperature, (!integrated).then_some(72.));
+            assert_eq!(sample.fan, Some(0.));
+            sensors.add_temperature(54usize as Handle, 1, integrated);
+            sensors
+                .fans
+                .extend([1200usize as Handle, 900usize as Handle]);
+            sample = GpuSample::default();
+            sensors.supplement(&mut sample);
+            assert_eq!((sample.temperature, sample.fan), (Some(54.), Some(1200.)));
+            sample.temperature = Some(43.);
+            sample.fan = Some(0.);
+            sensors.supplement(&mut sample);
+            assert_eq!((sample.temperature, sample.fan), (Some(43.), Some(0.)));
+        }
     }
 
     #[test]

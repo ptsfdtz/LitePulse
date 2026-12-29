@@ -238,6 +238,8 @@ pub struct Sample {
     pub gpu: String,
     pub gpu_load: Option<f32>,
     pub gpu_mhz: Option<f32>,
+    #[cfg(windows)]
+    pub gpu_voltage: Option<f32>,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
     pub shared: bool,

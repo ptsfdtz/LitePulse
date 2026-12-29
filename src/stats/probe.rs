@@ -11,7 +11,7 @@ use crate::{stats::SensorRow, wide};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -42,12 +42,33 @@ const MAX_AGE: Duration = Duration::from_secs(3);
 struct Frame {
     at: Instant,
     readings: Readings,
+    // The selected adapter is only known when the widget consumes the frame.
+    gt_temp: Option<f32>,
+    gt_power: Option<f32>,
     rows: Vec<SensorRow>,
     channels: Channels,
 }
 
+impl Frame {
+    fn for_adapter(&self, igpu: bool) -> Readings {
+        // Resolve fan roles only after taking manual assignments into account.
+        let mut builtin = Readings {
+            cpu_fan: None,
+            gpu_fan: None,
+            system_fan: None,
+            ..self.readings
+        };
+        if igpu {
+            builtin.gpu_temp = builtin.gpu_temp.or(self.gt_temp);
+            builtin.gpu_power = builtin.gpu_power.or(self.gt_power);
+        }
+        builtin
+    }
+}
+
 fn parse(frame: &str) -> Option<Frame> {
     let mut scan = Scan::default();
+    let mut intel = Scan::new(true);
     let mut rows = Vec::new();
     let mut channels = Channels::default();
     let mut ppt: Option<f32> = None;
@@ -82,35 +103,55 @@ fn parse(frame: &str) -> Option<Frame> {
                 scan.record(source, kind, &label, value);
                 format!("{value:.1} °C")
             }
-            "Power" if source == Source::Cpu && value > 0. && value <= 5000. => {
-                // LHM labels Intel package watts "CPU Package" and AMD "Package".
-                // CPU PPT is a fallback. Exclude PPT limits and individual cores.
-                match label.as_str() {
-                    "cpu package" | "package" => scan.record(source, kind, &label, value),
-                    "cpu ppt" => ppt = Some(ppt.unwrap_or(value).max(value)),
-                    _ => continue,
+            "Power" if (0.0..=5000.).contains(&value) && !label.contains("limit") => {
+                // Individual rails belong in the inventory only. Never add
+                // them to the package reading or use them in place of it.
+                if source == Source::Cpu {
+                    match label.as_str() {
+                        "cpu package" | "package" | "cpu ppt" if value == 0. => continue,
+                        "cpu package" | "package" => scan.record(source, kind, &label, value),
+                        "cpu ppt" => ppt = Some(ppt.unwrap_or(value).max(value)),
+                        _ => {}
+                    }
                 }
                 format!("{value:.1} W")
             }
+            "Voltage" if value > 0. && value <= 60. => format!("{value:.3} V"),
+            "Current" if (0.0..=5000.).contains(&value) => format!("{value:.2} A"),
+            "Clock" if value > 0. && value <= 20000. => format!("{value:.1} MHz"),
+            "Control" if (0.0..=100.).contains(&value) => format!("{value:.1} %"),
             "Fan" if fan_id.is_some() => {
                 scan.record(source, kind, &label, value);
                 format!("{value:.0} RPM")
             }
             _ => continue,
         };
+        if source == Source::Cpu && id.starts_with("/intelcpu/0/") {
+            intel.record(Source::IntelCpu, kind, &label, value);
+        }
+        let label = match kind {
+            "Voltage" if source == Source::Cpu && id.starts_with("/intelcpu/") => {
+                format!("{name} VID")
+            }
+            "Control" => format!("{} · {name}", tr("控制量", "Control")),
+            _ => name.into(),
+        };
         rows.push(SensorRow {
             device,
-            label: name.into(),
+            label,
             value: rendered,
             fan_id,
         });
     }
     let mut readings = scan.finish();
+    let gt = intel.finish();
     readings.cpu_power = readings.cpu_power.or(ppt);
     channels.derive(&mut readings);
     (!rows.is_empty()).then(|| Frame {
         at: Instant::now(),
         readings,
+        gt_temp: gt.gpu_temp,
+        gt_power: gt.gpu_power,
         rows,
         channels,
     })
@@ -120,12 +161,31 @@ pub(crate) fn builtin_prefix() -> &'static str {
     tr("内置 · ", "Built-in · ")
 }
 
-enum Session {
-    Waiting,
-    Live(Frame),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Starting,
+    NeedsAuthorization,
     Failed(&'static str),
 }
-static SESSION: Mutex<Session> = Mutex::new(Session::Waiting);
+
+enum Session {
+    Unavailable(Status),
+    Live(Box<Frame>),
+}
+
+impl Session {
+    fn begin_retry(&mut self) -> bool {
+        // Only a cancelled launch is safe to repeat. The frame relay can
+        // still be running after an authorized sensor provider fails.
+        if !matches!(self, Self::Unavailable(Status::NeedsAuthorization)) {
+            return false;
+        }
+        *self = Self::Unavailable(Status::Starting);
+        true
+    }
+}
+
+static SESSION: Mutex<Session> = Mutex::new(Session::Unavailable(Status::Starting));
 static PAWN: LazyLock<bool> = LazyLock::new(|| unsafe {
     let mut key = null_mut();
     let path = wide(r"SYSTEM\CurrentControlSet\Services\PawnIO");
@@ -154,10 +214,11 @@ pub(crate) fn has_channels() -> bool {
         .is_some_and(|(at, rows)| at.elapsed() < MAX_AGE && !rows.is_empty())
 }
 
-pub(crate) fn error() -> Option<&'static str> {
+pub(crate) fn status() -> Option<Status> {
     match &*SESSION.lock().unwrap() {
-        Session::Failed(message) => Some(message),
-        _ => None,
+        Session::Unavailable(status) => Some(*status),
+        Session::Live(f) if f.at.elapsed() < MAX_AGE => None,
+        Session::Live(_) => Some(Status::Starting),
     }
 }
 
@@ -202,25 +263,39 @@ pub(crate) fn board_fans() -> Option<String> {
     })
 }
 
-// Called once, by the primary widget after it acquires the instance lock.
+fn stopped(result: io::Result<()>) -> Status {
+    match result {
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => Status::NeedsAuthorization,
+        _ if *PAWN => Status::Failed(tr(
+            "PawnIO 未返回读数，请检查驱动和权限",
+            "No PawnIO data. Check driver and permissions.",
+        )),
+        _ => Status::Failed(tr(
+            "HAWK 未返回读数，请检查硬件和权限",
+            "No HAWK data. Check hardware and permissions.",
+        )),
+    }
+}
+
+// The primary widget makes one automatic attempt after acquiring the instance lock.
 pub(crate) fn start_on_launch() {
     thread::spawn(|| {
-        let message = match stream(false) {
-            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => tr(
-                "本次未授权 CPU / 主板采集",
-                "CPU and board sensor access denied",
-            ),
-            _ if *PAWN => tr(
-                "PawnIO 未返回读数，请检查驱动和权限",
-                "No PawnIO data. Check driver and permissions.",
-            ),
-            _ => tr(
-                "HAWK 未返回读数，请检查硬件和权限",
-                "No HAWK data. Check hardware and permissions.",
-            ),
-        };
-        *SESSION.lock().unwrap() = Session::Failed(message);
+        let status = stopped(stream(false));
+        if report_requested() {
+            let _ = writeln!(io::stderr(), "LitePulse sensors: {status:?}");
+        }
+        *SESSION.lock().unwrap() = Session::Unavailable(status);
     });
+}
+
+fn report_requested() -> bool {
+    std::env::args_os().any(|arg| arg == "--sensor-report")
+}
+
+pub(crate) fn retry_authorization() {
+    if SESSION.lock().unwrap().begin_retry() {
+        start_on_launch();
+    }
 }
 
 pub(super) fn supplement(
@@ -230,25 +305,19 @@ pub(super) fn supplement(
     mut channels: Channels,
 ) {
     channels.derive(readings);
+    let igpu = known_igpu(&model_key(gpu));
     let state = SESSION.lock().unwrap();
     if let Session::Live(f) = &*state
         && f.at.elapsed() < MAX_AGE
     {
-        // Resolve fan roles only after taking manual assignments into account.
-        let builtin = Readings {
-            cpu_fan: None,
-            gpu_fan: None,
-            system_fan: None,
-            ..f.readings
-        };
-        readings.supplement(builtin);
+        readings.supplement(f.for_adapter(igpu));
         channels.include_builtin(&f.channels, rows, &f.rows);
     }
     drop(state);
     // An OEM dGPU fan should not be attributed to an integrated adapter.
     let gpu_fan = readings.gpu_fan;
     fans::apply(readings, &channels.fans, &channels.temperatures);
-    if (gpu.is_empty() || known_igpu(&model_key(gpu))) && !fans::assignments().gpu_selected() {
+    if (gpu.is_empty() || igpu) && !fans::assignments().gpu_selected() {
         readings.gpu_fan = gpu_fan;
     }
     *SELECTABLE.lock().unwrap() = Some((Instant::now(), channels.rows));
@@ -357,6 +426,7 @@ fn stream(check: bool) -> io::Result<()> {
 }
 
 fn receive(pipe: &mut File, process: &OwnedHandle, check: bool) -> io::Result<usize> {
+    let report = !check && report_requested();
     let mut pending = Vec::new();
     let mut last = Instant::now();
     let mut chunk = [0; 8192];
@@ -410,7 +480,22 @@ fn receive(pipe: &mut File, process: &OwnedHandle, check: bool) -> io::Result<us
                             break 'session;
                         }
                     } else {
-                        *SESSION.lock().unwrap() = Session::Live(f);
+                        if report && frames < 3 {
+                            let _ = writeln!(io::stderr(), "LitePulse sensors: {:?}", f.readings);
+                            let _ =
+                                writeln!(io::stderr(), "Fan channels: {}", f.channels.fans.len());
+                            for row in &f.rows {
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "{}\t{}\t{}",
+                                    row.device,
+                                    row.label,
+                                    row.value
+                                );
+                            }
+                            frames += 1;
+                        }
+                        *SESSION.lock().unwrap() = Session::Live(Box::new(f));
                     }
                     last = Instant::now();
                 }
@@ -540,6 +625,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_cancelled_launch_allows_one_manual_retry() {
+        let cancelled = || stopped(Err(io::Error::from_raw_os_error(ERROR_CANCELLED as i32)));
+        let mut session = Session::Unavailable(cancelled());
+        assert!(session.begin_retry());
+        assert!(matches!(session, Session::Unavailable(Status::Starting)));
+        assert!(!session.begin_retry());
+        session = Session::Unavailable(cancelled());
+        assert!(session.begin_retry());
+
+        for exit in [Ok(()), Err(io::ErrorKind::BrokenPipe.into())] {
+            assert!(!Session::Unavailable(stopped(exit)).begin_retry());
+        }
+        let frame =
+            parse("CPU\tIntel\t/intelcpu/0/temperature/16\tTemperature\tCPU Package\t54").unwrap();
+        assert_eq!(frame.readings.cpu_temp, Some(54.));
+        assert!(!Session::Live(Box::new(frame)).begin_retry());
+    }
+
+    #[test]
     fn settings_list_only_fresh_unique_channels_and_keep_stopped_fans() {
         let frame = parse(concat!(
             "Board\tIO\t/temperature/0\tTemperature\tSystem\t36|",
@@ -608,13 +712,62 @@ mod tests {
         let intel = parse("CPU\tIntel\t/id\tPower\tCPU Package\t15").unwrap();
         assert_eq!(intel.rows[0].value, "15.0 W");
         assert_eq!(intel.readings.cpu_power, Some(15.));
-        for name in ["CPU PPT Limit", "Core #1 (SMU)", "CPU Cores", "GPU PPT"] {
-            assert!(parse(&format!("CPU\tCPU\t/id\tPower\t{name}\t75")).is_none());
+        assert!(parse("CPU\tCPU\t/id\tPower\tCPU PPT Limit\t75").is_none());
+        for name in ["Core #1 (SMU)", "CPU Cores", "GPU PPT"] {
+            let f = parse(&format!("CPU\tCPU\t/id\tPower\t{name}\t75")).unwrap();
+            assert_eq!(f.readings.cpu_power, None);
+            assert_eq!(f.rows[0].value, "75.0 W");
         }
         for raw in ["NaN", "inf", "0", "-1", "5001"] {
             assert!(parse(&format!("CPU\tCPU\t/id\tPower\tPackage\t{raw}")).is_none());
         }
-        assert!(parse("Board\tIO\t/id\tPower\tPackage\t80").is_none());
+        let board = parse("Board\tIO\t/id\tPower\tPackage\t80").unwrap();
+        assert_eq!(board.readings.cpu_power, None);
+    }
+
+    #[test]
+    fn detail_channels_keep_units_and_never_invent_fan_speeds() {
+        let f = parse(concat!(
+            "CPU\tIntel\t/intelcpu/0/voltage/0\tVoltage\tCPU Core\t1.075|",
+            "CPU\tIntel\t/intelcpu/0/clock/0\tClock\tBus Speed\t99.8|",
+            "Board\tIO\t/id1\tCurrent\tVcore\t4.5|",
+            "Board\tIO\t/id2\tControl\tCPU Fan\t75|",
+            "Board\tIO\t/id3\tFan\tCPU Fan Target\t1700"
+        ))
+        .unwrap();
+        assert_eq!(f.rows[0].label, "CPU Core VID");
+        assert_eq!(
+            f.rows.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(),
+            ["1.075 V", "99.8 MHz", "4.50 A", "75.0 %"]
+        );
+        assert!(f.channels.fans.is_empty());
+        assert_eq!(f.readings.cpu_fan, None);
+        for (kind, raw) in [
+            ("Control", "101"),
+            ("Clock", "-1"),
+            ("Current", "inf"),
+            ("Voltage", "NaN"),
+        ] {
+            assert!(parse(&format!("Board\tIO\t/id\t{kind}\tSensor\t{raw}")).is_none());
+        }
+    }
+
+    #[test]
+    fn cpu_graphics_channels_only_supplement_the_integrated_adapter() {
+        let f = parse(concat!(
+            "CPU\tIntel\t/intelcpu/0/power/1\tPower\tCPU Graphics\t4.5|",
+            "CPU\tIntel\t/intelcpu/0/temperature/3\tTemperature\tGT Cores\t50|",
+            "CPU\tIntel\t/intelcpu/0/temperature/4\tTemperature\tCPU Package\t64"
+        ))
+        .unwrap();
+        let gpu = f.for_adapter(true);
+        assert_eq!(
+            (gpu.cpu_temp, gpu.gpu_temp, gpu.gpu_power),
+            (Some(64.), Some(50.), Some(4.5))
+        );
+        let discrete = f.for_adapter(false);
+        assert_eq!((discrete.gpu_temp, discrete.gpu_power), (None, None));
+        assert_eq!(gpu.cpu_power, None);
     }
 
     #[test]

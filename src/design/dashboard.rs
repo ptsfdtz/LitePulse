@@ -242,17 +242,37 @@ impl Widget {
         } else {
             &self.stats.model
         };
+        let subtitle_text =
+            |text: &str| row_text(164., 10., 330., 32., text, 12.5, FAINT, false, false);
         #[cfg(all(windows, target_arch = "x86_64"))]
-        let subtitle = if overview && !d.test {
-            probe::error().unwrap_or(subtitle)
-        } else {
-            subtitle
+        let subtitle = match probe::status()
+            .filter(|_| self.dashboard_view != Dashboard::Processes && !d.test)
+        {
+            Some(probe::Status::NeedsAuthorization) => button(
+                164.,
+                11.,
+                178.,
+                tr("硬件采集未授权 · 重新授权", "Sensor access · Retry"),
+                true,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    probe::retry_authorization();
+                    cx.notify();
+                }),
+            ),
+            Some(probe::Status::Starting) => {
+                subtitle_text(tr("正在启动硬件采集…", "Starting sensor access…"))
+            }
+            Some(probe::Status::Failed(message)) => subtitle_text(message),
+            None => subtitle_text(subtitle),
         };
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let subtitle = subtitle_text(subtitle);
         root = root
             .child(bar(149., 18., 1., 16., GRID))
-            .child(row_text(
-                164., 10., 330., 32., subtitle, 12.5, FAINT, false, false,
-            ))
+            .child(subtitle)
             .child(switch.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
@@ -452,12 +472,17 @@ impl Widget {
         {
             let y = 47. + j as f32 * 28.;
             let valid = item.value(s).is_some();
+            let missing = if cfg!(windows) && matches!(item, CpuFan | GpuFan) {
+                tr("暂无转速", "No RPM data")
+            } else {
+                "—"
+            };
             a = a.child(field(
                 168.,
                 y,
                 199.,
                 title,
-                if valid { item.label(s) } else { "—".into() },
+                if valid { item.label(s) } else { missing.into() },
                 if valid { INK } else { FAINT },
             ));
         }
@@ -747,6 +772,23 @@ impl Widget {
     fn sensor_list(&self, root: Div, cx: &mut Context<Self>) -> Div {
         let s = &self.stats;
         let mut summary = Vec::new();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if probe::status().is_none()
+            && [CpuFan, GpuFan, SystemFan]
+                .iter()
+                .all(|metric| metric.value(s).is_none())
+            && !s
+                .sensor_rows()
+                .iter()
+                .any(|row| row.value.ends_with(" RPM"))
+        {
+            summary.push(SensorRow {
+                device: label(&s.board).to_owned(),
+                label: tr("风扇转速", "Fan speed").into(),
+                value: tr("未检测到转速反馈", "No RPM feedback").into(),
+                fan_id: None,
+            });
+        }
         #[cfg(windows)]
         if !s.data.frame_status.is_empty() {
             let display = match (s.data.fps, s.data.frame_ms) {

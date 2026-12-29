@@ -75,15 +75,23 @@ internal static class Probe
             for (int empty = 0; empty < 10; )
             {
                 var frame = new StringBuilder();
+                var details = mode == "pawnio-test" ? null : new StringBuilder();
                 if (opened)
                 {
                     foreach (IHardware device in pc.Hardware)
                     {
-                        try { Read(device, device.HardwareType == HardwareType.Cpu ? "CPU" : "Board", frame); }
+                        try { Read(device, device.HardwareType == HardwareType.Cpu ? "CPU" : "Board", frame, details); }
                         catch (Exception e) { Console.Error.WriteLine(e.Message); }
                     }
                 }
                 foreach (var provider in providers) provider.AppendTo(frame);
+                // Supplemental channels must never crowd temperatures, RPM
+                // or a late OEM provider out of the bounded pipe.
+                if (details != null && details.Length > 0 && frame.Length + details.Length < 60000)
+                {
+                    if (frame.Length > 0) frame.Append('|');
+                    frame.Append(details);
+                }
                 if (frame.Length == 0) empty++;
                 else empty = 0;
                 if (!Send(output, frame.ToString())) return 0;
@@ -101,39 +109,38 @@ internal static class Probe
         catch (IOException) { return false; } // the widget closed the pipe
     }
 
-    static void Read(IHardware device, string source, StringBuilder frame)
+    static void Read(IHardware device, string source, StringBuilder frame, StringBuilder details)
     {
         device.Update();
         foreach (ISensor sensor in device.Sensors)
         {
-            // Keep per-core power channels and PPT limits out of the bounded pipe.
-            if (sensor.SensorType == SensorType.Power)
-            {
-                if (source != "CPU" || (sensor.Name != "CPU Package" &&
-                    sensor.Name != "Package" && sensor.Name != "CPU PPT"))
-                    continue;
-            }
-            else if (sensor.SensorType != SensorType.Temperature && sensor.SensorType != SensorType.Fan)
+            var type = sensor.SensorType;
+            bool package = type == SensorType.Power && source == "CPU" &&
+                (sensor.Name == "CPU Package" || sensor.Name == "Package" || sensor.Name == "CPU PPT");
+            bool primary = package || type == SensorType.Temperature || type == SensorType.Fan;
+            if (!primary && type != SensorType.Power && type != SensorType.Voltage &&
+                type != SensorType.Current && type != SensorType.Clock && type != SensorType.Control)
                 continue;
+            var target = primary ? frame : details;
+            if (target == null || target.Length > (primary ? 32000 : 16000)) continue;
             float? value = sensor.Value;
             if (!value.HasValue || float.IsNaN(value.Value) || float.IsInfinity(value.Value))
                 continue;
-            if (sensor.SensorType == SensorType.Temperature && (value <= 0 || value > 150))
+            if (type == SensorType.Temperature && (value <= 0 || value > 150))
                 continue;
-            if (sensor.SensorType == SensorType.Fan && (value < 0 || value >= 65535))
+            if (type == SensorType.Fan && (value < 0 || value >= 65535))
                 continue;
-            if (sensor.SensorType == SensorType.Power && (value <= 0 || value > 5000))
+            if (type == SensorType.Power && (value < 0 || value > 5000 || (package && value == 0)))
                 continue;
-            if (frame.Length > 32000) break;
             string id = sensor.Identifier.ToString();
             if (!Provider.ValidField(device.Name) || !Provider.ValidField(id) ||
                 !Provider.ValidField(sensor.Name)) continue;
-            if (frame.Length > 0) frame.Append('|');
-            frame.Append(source).Append('\t').Append(device.Name).Append('\t')
+            if (target.Length > 0) target.Append('|');
+            target.Append(source).Append('\t').Append(device.Name).Append('\t')
                  .Append(id).Append('\t')
-                 .Append(sensor.SensorType).Append('\t').Append(sensor.Name).Append('\t')
+                 .Append(type).Append('\t').Append(sensor.Name).Append('\t')
                  .Append(value.Value.ToString("R", CultureInfo.InvariantCulture));
         }
-        foreach (IHardware child in device.SubHardware) Read(child, source, frame);
+        foreach (IHardware child in device.SubHardware) Read(child, source, frame, details);
     }
 }

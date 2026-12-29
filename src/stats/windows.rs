@@ -495,10 +495,18 @@ fn additional(
         }
     }
     if inventory {
+        // A header with an unknown role is still useful as its own RPM row.
         rows.sort_by_key(|row| {
-            ![" °C", " °F", " RPM", " ℃"]
+            if row.value.ends_with(" RPM") {
+                0
+            } else if [" °C", " °F", " ℃"]
                 .iter()
                 .any(|unit| row.value.ends_with(unit))
+            {
+                1
+            } else {
+                2
+            }
         });
         processors
             .get_or_insert_with(performance::LogicalProcessors::new)

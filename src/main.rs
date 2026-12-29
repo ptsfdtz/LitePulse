@@ -57,6 +57,7 @@ const COUNT: usize = 11;
 const TOGGLE_SMART: i32 = 32;
 const SET_RULE: i32 = 33;
 const TOGGLE_STRIP: i32 = 34;
+const OPEN_SENSORS: i32 = 38;
 const TOGGLE_LOCK: i32 = 3;
 const TOGGLE_HOVER: i32 = 8;
 struct Motion {
@@ -174,7 +175,11 @@ impl Widget {
     fn init(d: Rc<RefCell<Desk>>, _window: &gpui::Window, cx: &mut gpui::Context<Self>) -> Self {
         let now = clock();
         if !d.borrow().test && !std::env::args_os().any(|arg| arg == "--startup") {
-            send(OPEN_DETAILS);
+            send(if std::env::args_os().any(|arg| arg == "--sensors") {
+                OPEN_SENSORS
+            } else {
+                OPEN_DETAILS
+            });
         }
         #[cfg(windows)]
         let desk = {
@@ -293,10 +298,15 @@ impl Widget {
             resize = Some(self.extended);
             redraw = true;
         }
-        if matches!(code, 20 | OPEN_DETAILS) {
+        if matches!(code, 20 | OPEN_DETAILS | OPEN_SENSORS) {
+            let page = if code == OPEN_SENSORS {
+                Dashboard::Sensors
+            } else {
+                Dashboard::Overview
+            };
             // Only a second launch explicitly recovers a locked strip.
-            if self.open && (self.settings || self.dashboard_view != Dashboard::Overview) {
-                self.motion.enter_page(false);
+            if self.open && (self.settings || self.dashboard_view != page) {
+                self.motion.enter_page(page == Dashboard::Sensors);
             }
             if code == 20 && d.lock {
                 d.lock = false;
@@ -305,8 +315,17 @@ impl Widget {
             }
             d.show = true;
             self.settings = false;
-            self.dashboard_view = Dashboard::Overview;
-            self.hold_until = now + 3600;
+            self.dashboard_view = page;
+            if page == Dashboard::Sensors {
+                self.list_scroll
+                    .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+            }
+            self.hold_until = now
+                + if page == Dashboard::Sensors {
+                    8000
+                } else {
+                    3600
+                };
             self.left = 0;
             self.delay_until = 0;
             self.process = 0;
@@ -460,6 +479,16 @@ impl Widget {
         rect.2 += padding * 2;
         rect.3 += padding * 2;
         let old = self.open;
+        // Time spent on the secure desktop should not consume the installer's
+        // first look at sensor readings. Normal dismissal applies on interaction.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.hold_until != 0
+            && !self.settings
+            && self.dashboard_view == Dashboard::Sensors
+            && probe::status() == Some(probe::Status::Starting)
+        {
+            self.hold_until = now + 8000;
+        }
         if self.settings && self.hold_until == 0 && !self.open {
             self.entered = 0;
         } else if self.settings
@@ -518,7 +547,9 @@ impl Widget {
             // time the panel is open. A page change only repaints its body.
             #[cfg(windows)]
             d.begin_panel();
-            self.dashboard_view = Dashboard::Overview;
+            if code != OPEN_SENSORS {
+                self.dashboard_view = Dashboard::Overview;
+            }
             self.extended = true;
             resize = Some(true);
             self.process = 0;

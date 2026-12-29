@@ -78,6 +78,7 @@ impl State {
         for (id, label, checked) in [
             (TOGGLE_STRIP, self.visibility_label(), false),
             (OPEN_DETAILS, tr("查看概览", "Overview"), false),
+            (OPEN_SENSORS, tr("查看传感器", "Sensors"), false),
             (OPEN_SETTINGS, tr("打开设置", "Settings"), false),
             (0, "", false),
             (TOGGLE_LOCK, tr("鼠标穿透", "Click-through"), self.locked),
@@ -251,6 +252,7 @@ mod tests {
                 assert_eq!(GetMenuDefaultItem(menu, 0, 0), TOGGLE_STRIP as u32);
                 for (id, checked) in [
                     (OPEN_DETAILS, false),
+                    (OPEN_SENSORS, false),
                     (OPEN_SETTINGS, false),
                     (TOGGLE_LOCK, state.locked),
                     (TOGGLE_HOVER, state.hover),

@@ -70,14 +70,12 @@ jobs:
         run: cargo +stable test --locked stats::tests::live_sample -- --ignored
       - name: Build release
         run: cargo +stable build --release --locked
-      - name: Prepare executable and checksum
+      - name: Build Windows installer, portable executable and checksums
         if: runner.os == 'Windows'
-        run: |
-          New-Item -ItemType Directory dist
-          Copy-Item target/release/litepulse.exe dist/LitePulse.exe
-          Set-Location dist
-          $hash = (Get-FileHash LitePulse.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  LitePulse.exe`n" | Set-Content LitePulse.exe.sha256 -Encoding ascii -NoNewline
+        run: ./packaging/windows/package.ps1
+      - name: Verify per-user install, reinstall and removal
+        if: runner.os == 'Windows'
+        run: ./packaging/windows/test-install.ps1
       - name: Preserve Unix executable permissions in archive and generate checksum
         if: runner.os != 'Windows'
         shell: bash
@@ -121,7 +119,7 @@ jobs:
             echo "::error::Expected a version tag such as v2.0.0 or v2.1.0-rc.1"
             exit 1
           fi
-          for asset in LitePulse.exe LitePulse-{linux-x64,macos-arm64,macos-x64}.tar.gz; do
+          for asset in LitePulse.exe LitePulse-Setup-x64.exe LitePulse-{linux-x64,macos-arm64,macos-x64}.tar.gz; do
             sha256sum --check "$asset.sha256"
           done
           flags=(--latest)
@@ -134,6 +132,6 @@ jobs:
           else
             flags+=(--generate-notes)
           fi
-          gh release create "$TAG" LitePulse.exe LitePulse-*.tar.gz *.sha256 \
+          gh release create "$TAG" LitePulse.exe LitePulse-Setup-x64.exe LitePulse-*.tar.gz *.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "LitePulse $TAG" "${flags[@]}"

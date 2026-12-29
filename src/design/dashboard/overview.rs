@@ -1,0 +1,628 @@
+use super::*;
+
+#[cfg(windows)]
+fn local_time() -> [u16; 6] {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    [
+        t.wMonth,
+        t.wDay,
+        t.wDayOfWeek,
+        t.wHour,
+        t.wMinute,
+        t.wSecond,
+    ]
+}
+
+#[cfg(unix)]
+fn local_time() -> [u16; 6] {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut t = std::mem::zeroed();
+        libc::localtime_r(&now, &mut t);
+        [
+            t.tm_mon + 1,
+            t.tm_mday,
+            t.tm_wday,
+            t.tm_hour,
+            t.tm_min,
+            t.tm_sec,
+        ]
+        .map(|n| n as u16)
+    }
+}
+
+fn clock_card() -> Div {
+    let [month, day, week, h, m, s] = local_time();
+    let minutes = clock() / 60_000;
+    let (days, hours, mins) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    let (date, uptime) = if i18n::chinese() {
+        let weekday = ["日", "一", "二", "三", "四", "五", "六"][week as usize];
+        (
+            format!("{month} 月 {day} 日   周{weekday}"),
+            format!("运行 {days} 天 {hours:02} 时 {mins:02} 分"),
+        )
+    } else {
+        let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][week as usize];
+        let month = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ][month as usize - 1];
+        (
+            format!("{weekday}, {month} {day}"),
+            format!("Uptime {days}d {hours:02}h {mins:02}m"),
+        )
+    };
+    card(16., 52., 170., 116.)
+        .child(glyph(16., 15., 16., Icon::Clock, SKY))
+        .child(row_text(39., 11., 126., 24., date, 12., FAINT, true, false))
+        .child(row_text(
+            15.,
+            32.,
+            104.,
+            48.,
+            format!("{h:02}:{m:02}"),
+            36.,
+            INK,
+            true,
+            false,
+        ))
+        .child(row_text(
+            117.,
+            32.,
+            38.,
+            48.,
+            format!("{s:02}"),
+            20.,
+            SKY,
+            true,
+            false,
+        ))
+        .child(text(16., 81., 140., uptime, 11.5, FAINT, false, false))
+}
+
+fn meter(x: f32, y: f32, w: f32, n: f32, c: u32) -> Div {
+    let track = bar(x, y, w, 6., TRACK);
+    if n > 0. {
+        track.child(bar(0., 0., w * (n / 100.).min(1.), 6., c))
+    } else {
+        track
+    }
+}
+
+fn header(kind: Icon, title: &str, c: u32) -> Div {
+    box_at(15., 11., 110., 24.)
+        .child(glyph(0., 3., 18., kind, c))
+        .child(row_text(26., 0., 82., 24., title, 14., INK, true, false))
+}
+
+fn field(x: f32, y: f32, w: f32, title: &str, value: impl Into<String>, color: u32) -> Div {
+    box_at(x, y, w, 22.)
+        .child(row_text(0., 0., 50., 22., title, 12., FAINT, false, false))
+        .child(row_text(
+            50.,
+            0.,
+            w - 50.,
+            22.,
+            value,
+            13.,
+            color,
+            true,
+            true,
+        ))
+}
+
+fn memory_card(stats: &Stats, p: f32) -> Div {
+    let d = &stats.data;
+    let used = if d.total > 0. {
+        format!("{:.1} / {:.1} GB", d.gb, d.total)
+    } else {
+        "—".into()
+    };
+    let free = if d.total > 0. {
+        format!("{} {:.1} GB", tr("可用", "Free"), d.total - d.gb)
+    } else {
+        "—".into()
+    };
+    card(196., 52., 204., 116.)
+        .child(header(Icon::Memory, tr("内存", "Memory"), accent(Ram)))
+        .child(row_text(
+            116.,
+            11.,
+            72.,
+            24.,
+            percent(stats.val[1]),
+            16.,
+            accent(Ram),
+            true,
+            true,
+        ))
+        .child(meter(16., 43., 172., p * stats.val[1], accent(Ram)))
+        .child(field(16., 55., 172., tr("已用", "Used"), used, INK))
+        .child(text(
+            16.,
+            81.,
+            86.,
+            label(&stats.ram),
+            11.5,
+            FAINT,
+            false,
+            false,
+        ))
+        .child(text(98., 81., 90., free, 11.5, FAINT, false, true))
+}
+
+impl Widget {
+    pub(super) fn overview(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        let s = &self.stats;
+        #[cfg(windows)]
+        let context = (tr("前台", "Active"), label(&self.tasks.front));
+        #[cfg(unix)]
+        let context = (tr("架构", "Arch"), std::env::consts::ARCH);
+        let board_fan = SystemFan.value(s).map(|_| {
+            let label = if s.data.sensors.system_fan.is_some() {
+                tr("机箱扇", "Case fan")
+            } else {
+                tr("双扇均速", "Fan avg")
+            };
+            (label, SystemFan.label(s))
+        });
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let board_fan =
+            board_fan.or_else(|| probe::board_fans().map(|rpm| (tr("风扇", "Fan"), rpm)));
+        let board_temp = SystemTemp.value(s);
+        let board = card(410., 52., 384., 116.)
+            .child(header(Icon::Board, tr("主板", "Board"), accent(SystemTemp)))
+            .child(row_text(
+                93.,
+                11.,
+                275.,
+                24.,
+                label(&s.board),
+                13.,
+                INK,
+                true,
+                true,
+            ))
+            .child(bar(16., 43., 352., 1., GRID))
+            .child(field(
+                16.,
+                52.,
+                if board_temp.is_some() { 163. } else { 352. },
+                if cfg!(target_os = "macos") {
+                    tr("系统", "System")
+                } else {
+                    "BIOS"
+                },
+                label(&s.bios),
+                INK,
+            ))
+            .child(field(
+                16.,
+                81.,
+                if board_fan.is_some() { 163. } else { 352. },
+                context.0,
+                context.1,
+                INK,
+            ))
+            .when_some(board_temp, |card, temp| {
+                card.child(field(
+                    201.,
+                    52.,
+                    167.,
+                    if s.data.sensors.system_temp.is_some() {
+                        tr("温度", "Temp")
+                    } else {
+                        tr("近区最高", "Zone max")
+                    },
+                    format!("{temp:.0} °C"),
+                    INK,
+                ))
+            })
+            .when_some(board_fan, |card, (title, rpm)| {
+                card.child(field(201., 81., 167., title, rpm, INK))
+            });
+        root.child(clock_card())
+            .child(memory_card(s, self.progress))
+            .child(board)
+            .child(self.processor(false))
+            .child(self.processor(true))
+            .child(self.storage(cx))
+            .child(self.power())
+            .child(self.network())
+    }
+
+    fn processor(&self, gpu: bool) -> Div {
+        let s = &self.stats;
+        let d = &s.data;
+        let (x, i, kind, title, name, clock, temp, fan, color) = if gpu {
+            (
+                410.,
+                2,
+                Icon::Gpu,
+                "GPU",
+                &d.gpu,
+                GpuMhz,
+                GpuTemp,
+                GpuFan,
+                accent(Gpu),
+            )
+        } else {
+            (
+                16.,
+                0,
+                Icon::Cpu,
+                "CPU",
+                &s.cpu,
+                CpuMhz,
+                CpuTemp,
+                CpuFan,
+                accent(Cpu),
+            )
+        };
+        let interp = self.interpolation();
+        let n = s.val[i];
+        let shown = if n < 0. || self.previous[i] < 0. {
+            n
+        } else {
+            self.previous[i] + (n - self.previous[i]) * interp
+        };
+        let (info, info_color) = if gpu {
+            let hz = d.refresh_hz.map(|n| format!("{n} Hz")).unwrap_or_default();
+            if let Some(f) = d.fps {
+                (format!("{f:.0} FPS   {hz}"), accent(Fps))
+            } else if cfg!(windows) {
+                (format!("— FPS   {hz}"), accent(Fps))
+            } else {
+                (hz, color)
+            }
+        } else {
+            (s.cores.clone(), color)
+        };
+        let mut a = card(x, 178., 384., 199.)
+            .child(header(kind, title, color))
+            .child(row_text(
+                81.,
+                11.,
+                287.,
+                24.,
+                label(name),
+                13.,
+                FAINT,
+                true,
+                true,
+            ))
+            .child(box_at(19., 46., 116., 116.).child(gauge(shown * self.progress, color, None)))
+            .child(row_center(19., 78., 116., 40., percent(shown), 28., INK))
+            .child(
+                row_text(
+                    19.,
+                    117.,
+                    116.,
+                    22.,
+                    tr("占用率", "Usage"),
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                )
+                .justify_center(),
+            )
+            .child(row_center(7., 160., 140., 24., info, 12., info_color))
+            .child(bar(151., 51., 1., 128., GRID));
+        let frequency_title = if cfg!(target_os = "macos") && !gpu {
+            tr("参考频率", "Base")
+        } else {
+            tr("频率", "Clock")
+        };
+        let fan_row = if !gpu && d.sensors.cpu_fan.is_none() && d.sensors.system_fan.is_some() {
+            (tr("系统风扇", "Sys fan"), SystemFan)
+        } else {
+            (tr("风扇", "Fan"), fan)
+        };
+        for (j, (title, item)) in [
+            (frequency_title, clock),
+            (tr("温度", "Temp"), temp),
+            fan_row,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 47. + j as f32 * 28.;
+            let valid = item.value(s).is_some();
+            let missing = if cfg!(windows) && matches!(item, CpuFan | GpuFan) {
+                tr("暂无转速", "No RPM data")
+            } else {
+                "—"
+            };
+            a = a.child(field(
+                168.,
+                y,
+                199.,
+                title,
+                if valid { item.label(s) } else { missing.into() },
+                if valid { INK } else { FAINT },
+            ));
+        }
+        if gpu {
+            a = a
+                .child(text(
+                    168.,
+                    135.,
+                    60.,
+                    if d.shared {
+                        tr("共享显存", "Shared")
+                    } else {
+                        tr("显存", "VRAM")
+                    },
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                ))
+                .child(text(
+                    226.,
+                    135.,
+                    141.,
+                    capacity(d.vram_used, d.vram_total),
+                    12.5,
+                    INK,
+                    true,
+                    true,
+                ))
+                .child(meter(
+                    168.,
+                    167.,
+                    199.,
+                    VramPercent.value(s).unwrap_or(0.) * self.progress,
+                    color,
+                ));
+        } else {
+            a = a.child(box_at(168., 135., 199., 41.).child(graph(
+                s.hist[i],
+                color,
+                self.progress,
+                interp,
+            )));
+        }
+        a
+    }
+
+    fn storage(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.stats;
+        let drives = &s.data.drives;
+        let pages = drives.len().max(1);
+        let current = self.drive_page % pages;
+        let mut a =
+            card(16., 387., 312., 137.).child(header(Icon::Disk, tr("磁盘", "Disk"), accent(Read)));
+        if let Some(drive) = drives.get(current) {
+            let drive_label = match drive.temperature {
+                Some(t) => format!("{}  {t:.0} °C  {}", drive.mount, drive.name),
+                None => format!("{}  {}", drive.mount, drive.name),
+            };
+            let n = 100. * drive.used as f32 / drive.total as f32;
+            a = a
+                .child(row_text(
+                    85.,
+                    11.,
+                    if pages > 1 { 125. } else { 210. },
+                    24.,
+                    drive_label,
+                    12.,
+                    FAINT,
+                    true,
+                    false,
+                ))
+                .child(text(
+                    16.,
+                    41.,
+                    32.,
+                    tr("已用", "Used"),
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                ))
+                .child(text(
+                    48.,
+                    41.,
+                    188.,
+                    capacity(Some(drive.used), Some(drive.total)),
+                    13.,
+                    INK,
+                    true,
+                    false,
+                ))
+                .child(text(
+                    238.,
+                    41.,
+                    58.,
+                    percent(n),
+                    12.5,
+                    accent(Read),
+                    true,
+                    true,
+                ))
+                .child(meter(
+                    16.,
+                    68.,
+                    280.,
+                    n * self.progress,
+                    if n > 90. { RED } else { accent(Read) },
+                ));
+        } else {
+            a = a.child(text(
+                16.,
+                43.,
+                280.,
+                tr("磁盘空间   —", "Disk space   —"),
+                12.,
+                FAINT,
+                false,
+                false,
+            ));
+        }
+        if pages > 1 {
+            a = a.child(row_center(
+                238.,
+                10.,
+                36.,
+                26.,
+                format!("{}/{}", current + 1, pages),
+                11.,
+                FAINT,
+            ));
+            for (prev, x, kind) in [
+                (true, 212., Icon::ChevronLeft),
+                (false, 274., Icon::ChevronRight),
+            ] {
+                a = a.child(key(x, 10., kind, INK).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.drive_page = (current + if prev { pages - 1 } else { 1 }) % pages;
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        for (i, metric) in [Read, Write].into_iter().enumerate() {
+            let x = 16. + 146. * i as f32;
+            let c = accent(metric);
+            a = a
+                .child(row_text(
+                    x,
+                    80.,
+                    20.,
+                    22.,
+                    metric.info().2,
+                    13.,
+                    c,
+                    true,
+                    false,
+                ))
+                .child(box_at(x + 24., 82., 108., 18.).child(graph(
+                    s.disk_hist[i],
+                    c,
+                    self.progress,
+                    self.interpolation(),
+                )))
+                .child(text(
+                    x,
+                    101.,
+                    133.,
+                    rate(s.data.disk[i]),
+                    14.,
+                    INK,
+                    true,
+                    false,
+                ));
+        }
+        a
+    }
+
+    fn power(&self) -> Div {
+        let mut a =
+            card(338., 387., 150., 137.).child(header(Icon::Power, tr("功耗", "Power"), GOLD));
+        for (i, (label, item)) in [("CPU", CpuPower), ("GPU", GpuPower)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = 47. + i as f32 * 43.;
+            a = a
+                .child(row_text(
+                    16.,
+                    y,
+                    36.,
+                    22.,
+                    label,
+                    12.,
+                    accent(item),
+                    true,
+                    false,
+                ))
+                .child(row_text(
+                    51.,
+                    y,
+                    83.,
+                    22.,
+                    item.label(&self.stats),
+                    15.,
+                    INK,
+                    true,
+                    true,
+                ));
+        }
+        a.child(bar(16., 78., 118., 1., GRID))
+    }
+
+    fn network(&self) -> Div {
+        let s = &self.stats;
+        let data = &s.data;
+        let mut a = card(498., 387., 296., 137.)
+            .child(header(Icon::Network, tr("网络", "Network"), BLUE))
+            .child(row_text(
+                102.,
+                11.,
+                178.,
+                24.,
+                label(&data.network),
+                12.,
+                FAINT,
+                false,
+                true,
+            ));
+        for (i, title) in [tr("下载", "Down"), tr("上传", "Up")]
+            .into_iter()
+            .enumerate()
+        {
+            let y = 40. + i as f32 * 45.;
+            let color = accent([Down, Up][i]);
+            let total = if data.net[i].is_some() {
+                capacity(Some(data.net_total[i]), None)
+            } else {
+                "—".into()
+            };
+            a = a
+                .child(row_text(16., y, 38., 20., title, 12., color, true, false))
+                .child(row_text(
+                    58.,
+                    y,
+                    113.,
+                    20.,
+                    rate(data.net[i]),
+                    13.5,
+                    INK,
+                    true,
+                    false,
+                ))
+                .child(row_text(
+                    16.,
+                    y + 20.,
+                    38.,
+                    18.,
+                    tr("累计", "Total"),
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                ))
+                .child(row_text(
+                    58.,
+                    y + 20.,
+                    113.,
+                    18.,
+                    total,
+                    12.,
+                    FAINT,
+                    false,
+                    false,
+                ))
+                .child(box_at(178., y + 3., 102., 31.).child(graph(
+                    s.net_hist[i],
+                    color,
+                    self.progress,
+                    self.interpolation(),
+                )));
+        }
+        a
+    }
+}
